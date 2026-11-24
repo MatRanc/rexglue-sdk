@@ -219,6 +219,10 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
   };
   JumpTableType table_type = JumpTableType::kAbsolute;
   u8 index_reg = 0xFF;
+  // Whether table_addr/base_addr already include their low half. A full address can end in
+  // 0x0000 (lis + addi 0), so (addr & 0xFFFF) == 0 can't tell "hi only" apart.
+  bool table_lo_applied = false;
+  bool base_lo_applied = false;
   u8 final_index_reg = 0xFF;
   int shift_amount = 0;
 
@@ -357,6 +361,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
                     bctr_addr, scan_addr, hi, found_load);
         if (found_load) {
           if (table_addr == 0) {
+            table_lo_applied = has_pending_table_lo;
             table_addr = has_pending_table_lo
                              ? combine_hi_lo(hi, pending_table_lo, pending_table_lo_is_addi)
                              : hi;
@@ -366,6 +371,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
           }
         } else {
           if (base_addr == 0) {
+            base_lo_applied = has_pending_base_lo;
             base_addr = has_pending_base_lo
                             ? combine_hi_lo(hi, pending_base_lo, pending_base_lo_is_addi)
                             : hi;
@@ -385,6 +391,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
           if (table_addr == 0) {
             if (has_pending_table_hi) {
               table_addr = combine_hi_lo(pending_table_hi, lo, is_addi);
+              table_lo_applied = true;
               has_pending_table_hi = false;
               REXCG_TRACE("detectJumpTable: bctr=0x{:08X} set tableAddr=0x{:08X} from pending",
                           bctr_addr, table_addr);
@@ -394,8 +401,9 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
               has_pending_table_lo = true;
               REXCG_TRACE("detectJumpTable: bctr=0x{:08X} pending tableLo=0x{:04X}", bctr_addr, lo);
             }
-          } else if ((table_addr & 0xFFFF) == 0) {
+          } else if (!table_lo_applied) {
             table_addr = combine_hi_lo(table_addr, lo, is_addi);
+            table_lo_applied = true;
             REXCG_TRACE("detectJumpTable: bctr=0x{:08X} combined tableAddr=0x{:08X}", bctr_addr,
                         table_addr);
           }
@@ -403,6 +411,7 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
           if (base_addr == 0) {
             if (has_pending_base_hi) {
               base_addr = combine_hi_lo(pending_base_hi, lo, is_addi);
+              base_lo_applied = true;
               has_pending_base_hi = false;
               REXCG_TRACE("detectJumpTable: bctr=0x{:08X} set baseAddr=0x{:08X} from pending",
                           bctr_addr, base_addr);
@@ -412,8 +421,9 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
               has_pending_base_lo = true;
               REXCG_TRACE("detectJumpTable: bctr=0x{:08X} pending baseLo=0x{:04X}", bctr_addr, lo);
             }
-          } else if ((base_addr & 0xFFFF) == 0) {
+          } else if (!base_lo_applied) {
             base_addr = combine_hi_lo(base_addr, lo, is_addi);
+            base_lo_applied = true;
             REXCG_TRACE("detectJumpTable: bctr=0x{:08X} combined baseAddr=0x{:08X}", bctr_addr,
                         base_addr);
           }
