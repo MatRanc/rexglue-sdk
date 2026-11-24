@@ -677,6 +677,12 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, u32 packet
 
   u32 base_index = (packet & 0x7FFF);
   u32 write_one_reg = (packet >> 15) & 0x1;
+  if (!write_one_reg) {
+    // Consecutive registers: take the bulk path, which backends override to handle whole
+    // constant ranges at once instead of register by register.
+    WriteRegisterRangeFromRing(reader, base_index, count);
+    return true;
+  }
   for (u32 m = 0; m < count; m++) {
     u32 reg_data = reader->ReadAndSwap<u32>();
     u32 target_index = write_one_reg ? base_index : base_index + m;
