@@ -950,6 +950,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool is_memory = (wait_info & 0x10) != 0;
 
   bool matched = false;
+  // Log a wait that never ends (a guest/GPU deadlock) once, with what it polls.
+  const auto wait_began = std::chrono::steady_clock::now();
+  bool stall_logged = false;
   u32 attempts = 0;
   const auto back_off = [&attempts] {
     constexpr u32 kYields = 16;
@@ -1006,6 +1009,12 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      if (!stall_logged && std::chrono::steady_clock::now() - wait_began > std::chrono::seconds(3)) {
+        stall_logged = true;
+        REXGPU_WARN(
+            "WAIT_REG_MEM stalled >3s: {} 0x{:08X} func {} ref 0x{:08X} mask 0x{:08X} value 0x{:08X}",
+            is_memory ? "mem" : "reg", poll_reg_addr, wait_function, ref, mask, value);
+      }
       if (wait >= 0x100) {
         PrepareForWait();
         if (!graphics_system_->IsVSyncEnabled()) {
