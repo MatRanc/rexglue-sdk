@@ -55,6 +55,11 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(std::string, render_target_path, "", "Render target implementation path",
               kStartupOnly);
   REX_SETTING(bool, sparse_shared_memory, true, "Use sparse shared memory", kRestart);
+  REX_SETTING(bool, spirv_pixel_shader_no_contraction, true,
+              "Keep the NoContraction decoration (no fused multiply-add) on pixel shader "
+              "arithmetic. false lets the host compiler fuse multiplies and adds in pixel shaders, "
+              "faster on GPUs where the decoration disables fast paths (Apple GPUs via MoltenVK); "
+              "vertex shaders always keep it for position invariance");
   REX_SETTING(bool, cube_map_edge_filtering_off, false,
               "Sample cube maps without edge filtering across faces");
   REX_SETTING(bool, require_geometry_shader, !REX_PLATFORM_MAC,

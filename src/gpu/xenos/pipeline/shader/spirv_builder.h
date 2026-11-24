@@ -35,6 +35,10 @@ class SPIRVBuilder : public spv::Builder {
   spv::Id CreateQuadOp(spv::Op op_code, spv::Id type_id, spv::Id operand1, spv::Id operand2,
                        spv::Id operand3, spv::Id operand4);
 
+  /** Whether the NoContraction helpers decorate their results. Off lets the host compiler fuse
+   * multiplies and adds. */
+  void SetNoContraction(bool no_contraction) { no_contraction_ = no_contraction; }
+
   spv::Id CreateNoContractionUnaryOp(spv::Op op_code, spv::Id type_id, spv::Id operand);
   spv::Id CreateNoContractionBinOp(spv::Op op_code, spv::Id type_id, spv::Id operand1,
                                    spv::Id operand2);
@@ -133,6 +137,9 @@ class SPIRVBuilder : public spv::Builder {
 
     Branch current_branch_ = Branch::kSelection;
   };
+
+ private:
+  bool no_contraction_ = true;
 };
 
 }  // namespace rex::gpu

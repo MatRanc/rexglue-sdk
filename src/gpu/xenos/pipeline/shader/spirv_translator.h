@@ -78,6 +78,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
       /** Set for point primitives and clear for others when param_gen_enable is set. */
       u32 param_gen_point : 1;
       DepthStencilMode depth_stencil_mode : 3;
+      /** Strip NoContraction from the pixel shader (gpu.vulkan.spirv_pixel_shader_no_contraction
+       * false). */
+      u32 contraction_allowed : 1;
     } pixel;
     u64 value = 0;
 

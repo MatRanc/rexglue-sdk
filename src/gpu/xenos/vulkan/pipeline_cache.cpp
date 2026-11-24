@@ -716,6 +716,8 @@ SPIRVShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
           shader.GetDynamicAddressableRegisterCount(
               regs.Get<xenos::reg::SQ_PROGRAM_CNTL>().ps_num_reg)));
 
+  modification.pixel.contraction_allowed =
+      !command_processor_.GetVulkanSettings().spirv_pixel_shader_no_contraction.Get();
   modification.pixel.interpolator_mask = interpolator_mask;
   modification.pixel.interpolators_centroid =
       interpolator_mask & ~xenos::GetInterpolatorSamplingPattern(
@@ -3268,7 +3270,9 @@ void VulkanPipelineCache::StorageWriteThread() {
         storage_.write_flush_pipelines = false;
         flush_pipelines = true;
       }
-      if (!shader && !write_pipeline) {
+      // A flush taken from the request flags runs at the top of the loop; waiting first would
+      // leave the written data in the stream buffer until the next storage request.
+      if (!shader && !write_pipeline && !flush_shaders && !flush_pipelines) {
         storage_.write_request_cond.wait(lock);
         continue;
       }
