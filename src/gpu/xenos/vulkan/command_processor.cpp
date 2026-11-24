@@ -3914,7 +3914,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     shared_memory_->RangeWrittenByGPU(0, SharedMemory::kBufferSize);
   }
 
-  if (IsReadbackMemexportEnabled() && !memexport_ranges_.empty()) {
+  if (!memexport_ranges_.empty() && IsReadbackMemexportEnabled()) {
     u32 memexport_total_size = 0;
     for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
       memexport_total_size += memexport_range.size_bytes;

@@ -2550,7 +2550,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
       // Stream constants can be invalid or dynamic, so destinations may be unknown.
       shared_memory_->RangeWrittenByGPU(0, SharedMemory::kBufferSize);
     }
-    if (IsReadbackMemexportEnabled() && !memexport_ranges_.empty()) {
+    if (!memexport_ranges_.empty() && IsReadbackMemexportEnabled()) {
       u32 memexport_total_size = 0;
       for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
         memexport_total_size += memexport_range.size_bytes;

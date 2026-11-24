@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <cstdlib>
+#include <format>
 #include <limits>
 
 #include "binary_view.h"
@@ -61,6 +64,16 @@ BinaryView BinaryView::FromModule(const kernel::GuestModule& module) {
       REXCG_DEBUG("BinaryView: skipping section '{}' (extends past image end 0x{:08X})",
                   section.name, image_end);
       continue;
+    }
+
+    // REXGLUE_DUMP_SECTIONS=<dir>: write each decoded section to <dir>/<VA>_<name>.bin
+    // for offline scanning (code pointers in data, strings).
+    if (const char* dump_dir = std::getenv("REXGLUE_DUMP_SECTIONS")) {
+      auto out = std::format("{}/{:08X}_{}.bin", dump_dir, section.virtual_address, section.name);
+      if (FILE* f = std::fopen(out.c_str(), "wb")) {
+        std::fwrite(section.host_data, 1, section.virtual_size, f);
+        std::fclose(f);
+      }
     }
 
     view.section_names_.push_back(std::string(section.name));

@@ -607,6 +607,7 @@ void SPIRVShaderTranslator::StartTranslation() {
 
 std::vector<u8> SPIRVShaderTranslator::CompleteTranslation() {
   bool rectangle_vertex_loop = IsSPIRVRectangleListVertexLoopEnabled();
+  spv::Instruction* rectangle_next_pc_phi = nullptr;
   if (!is_depth_only_fragment_shader_) {
     CloseExecConditionals();
     bool has_main_switch = !GetCurrentShader().GetLabelAddresses().empty();
@@ -625,14 +626,22 @@ std::vector<u8> SPIRVShaderTranslator::CompleteTranslation() {
     builder_->setBuildPoint(main_loop_continue_);
     if (has_main_switch) {
       // OpPhi must be first in the block, and program counter -1 selects no switch case.
-      if (main_switch_next_pc_phi_operands_.empty()) {
+      if (!rectangle_vertex_loop && main_switch_next_pc_phi_operands_.empty()) {
         main_switch_next_pc_phi_operands_.push_back(builder_->makeIntConstant(-1));
       }
       std::unique_ptr<spv::Instruction> main_loop_pc_next_op = std::make_unique<spv::Instruction>(
           main_loop_pc_next_, type_int,
-          main_switch_next_pc_phi_operands_.size() >= 2 ? spv::OpPhi : spv::OpCopyObject);
-      for (spv::Id operand : main_switch_next_pc_phi_operands_) {
-        main_loop_pc_next_op->addIdOperand(operand);
+          rectangle_vertex_loop || main_switch_next_pc_phi_operands_.size() >= 2
+              ? spv::OpPhi
+              : spv::OpCopyObject);
+      if (rectangle_vertex_loop) {
+        // The rectangle loop adds another predecessor while emitting its next guest vertex
+        // path below. Finalize the Phi only after that path exists.
+        rectangle_next_pc_phi = main_loop_pc_next_op.get();
+      } else {
+        for (spv::Id operand : main_switch_next_pc_phi_operands_) {
+          main_loop_pc_next_op->addIdOperand(operand);
+        }
       }
       builder_->getBuildPoint()->addInstruction(std::move(main_loop_pc_next_op));
     }
@@ -1063,6 +1072,12 @@ std::vector<u8> SPIRVShaderTranslator::CompleteTranslation() {
       }
       function_main_->addBlock(main_loop_exit_);
       builder_->setBuildPoint(main_loop_exit_);
+    }
+  }
+
+  if (rectangle_next_pc_phi) {
+    for (spv::Id operand : main_switch_next_pc_phi_operands_) {
+      rectangle_next_pc_phi->addIdOperand(operand);
     }
   }
 
