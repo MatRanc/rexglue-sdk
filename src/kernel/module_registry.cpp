@@ -626,6 +626,16 @@ std::optional<ModuleRegistry::RecompiledModule> ModuleRegistry::FindRecompiledMo
       return info;
     }
   }
+  // A relative XexLoadImage name is joined to the executable's resolved device path
+  // (\Device\Harddisk0\Partition1\x.dll), which normalizes to
+  // "device/harddisk0/partition1/x.dll": match the manifest path as a suffix.
+  for (const auto& info : recompiled_modules_) {
+    if (!info.guest_path.empty() && normalized.size() > info.guest_path.size() &&
+        normalized.ends_with(info.guest_path) &&
+        normalized[normalized.size() - info.guest_path.size() - 1] == '/') {
+      return info;
+    }
+  }
   return std::nullopt;
 }
 
