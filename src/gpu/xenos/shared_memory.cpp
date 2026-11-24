@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -386,6 +387,12 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
     }
     upload_ranges_.emplace_back(page_start, page_count);
   };
+  // Common case: all valid already, no need for the lock.
+  if (std::ranges::all_of(merged_ranges, [this](const std::pair<u32, u32>& range) {
+        return ArePagesValidUnlocked(range.first, range.second);
+      })) {
+    return true;
+  }
   {
     auto lock = AcquireLock();
     for (const std::pair<u32, u32>& range : merged_ranges) {
@@ -445,7 +452,45 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   return UploadRanges(upload_ranges_);
 }
 
+// The draw path calls RequestRange for every vertex buffer and texture, and nearly always
+// everything is valid already. A page reading as valid here is as good as reading it under the
+// lock and then unlocking: a CPU write racing with this check is the same race the locked version
+// has right after it unlocks. Invalid pages fall through to the locked path, which uploads.
+bool SharedMemory::ArePagesValidUnlocked(u32 start, u32 length) const {
+  u32 page_first = start >> page_size_log2_;
+  u32 page_last = (start + length - 1) >> page_size_log2_;
+  u32 block_first = page_first >> 6;
+  u32 block_last = page_last >> 6;
+  for (u32 i = block_first; i <= block_last; ++i) {
+    u64 want = ~static_cast<u64>(0);
+    if (i == block_first) {
+      want &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
+    }
+    if (i == block_last && (page_last & 63) != 63) {
+      want &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
+    }
+    const u64 valid = std::atomic_ref<u64>(const_cast<u64&>(system_page_flags_valid_[i]))
+                          .load(std::memory_order_acquire);
+    if ((valid & want) != want) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool SharedMemory::RequestRange(u32 start, u32 length) {
+  if (!length) {
+    return true;
+  }
+  if (start > kBufferSize || (kBufferSize - start) < length) {
+    return false;
+  }
+  if (!AllocateHostGPUMemory(start, length)) {
+    return false;
+  }
+  if (ArePagesValidUnlocked(start, length)) {
+    return true;
+  }
   std::pair<u32, u32> range(start, length);
   return RequestRanges(&range, 1);
 }
