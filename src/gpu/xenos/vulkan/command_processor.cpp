@@ -12,8 +12,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <iterator>
 #include <mutex>
 #include <span>
@@ -3434,6 +3436,27 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
 
   const gpu::vulkan::VulkanDevice::Properties& device_properties =
       GetVulkanDevice()->GetProperties();
+
+  // Diagnostic (gpu.vulkan.log_draw_prim_types): every 5 s, how many draws of each Xenos
+  // primitive type were issued, to spot types that go through the no-geometry-shader
+  // fallbacks (Metal).
+  if (GetVulkanSettings().log_draw_prim_types.Get()) {
+    static u32 prim_counts[64];
+    static auto last_log = std::chrono::steady_clock::now();
+    ++prim_counts[static_cast<u32>(prim_type) & 63];
+    auto now = std::chrono::steady_clock::now();
+    if (now - last_log > std::chrono::seconds(5)) {
+      last_log = now;
+      std::string line;
+      for (u32 i = 0; i < 64; ++i) {
+        if (prim_counts[i]) {
+          line += std::format(" {:02X}:{}", i, prim_counts[i]);
+        }
+        prim_counts[i] = 0;
+      }
+      REXGPU_WARN("draw prim types (5s):{}", line);
+    }
+  }
 
   memexport_ranges_.clear();
 
