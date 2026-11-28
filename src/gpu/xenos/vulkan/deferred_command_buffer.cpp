@@ -31,6 +31,62 @@ void DeferredCommandBuffer::Reset() {
   command_stream_.Clear();
   hoisted_stream_.Clear();
   write_stream_ = &command_stream_;
+  last_begin_args_offset_ = SIZE_MAX;
+  render_area_tracking_ = false;
+  tracked_clear_rects_.clear();
+  current_scissor_known_ = false;
+  current_viewport_known_ = false;
+  next_draw_max_y_ = UINT32_MAX;
+}
+
+void DeferredCommandBuffer::TrackRenderAreaOfLastBegin(u32 owned_max_y) {
+  // A clear load op only clears inside the render area: a clearing pass keeps every row its
+  // render targets own (nothing past them is ever read), or its whole area if that is unknown.
+  if (last_begin_args_offset_ == SIZE_MAX || (last_begin_has_clear_ && owned_max_y == UINT32_MAX) ||
+      MwSkip('W')) {  // TEMP W: A/B off
+    return;
+  }
+  const VkRect2D& render_area = RenderAreaOfLastBegin();
+  // The Metal render target size is the far corner of the render area, so
+  // only areas starting at the origin are shrunk.
+  if (render_area.offset.x || render_area.offset.y) {
+    return;
+  }
+  render_area_tracking_ = true;
+  tracked_render_area_limit_ = render_area.extent;
+  tracked_right_ = 0;
+  tracked_bottom_ = 0;
+  if (last_begin_has_clear_) {
+    tracked_right_ = render_area.extent.width;
+    tracked_bottom_ = std::min(owned_max_y, render_area.extent.height);
+  }
+  tracked_clear_rects_.clear();
+}
+
+VkRect2D& DeferredCommandBuffer::RenderAreaOfLastBegin() {
+  uintmax_t* args = command_stream_.Data() + last_begin_args_offset_;
+  return last_begin_is_dynamic_rendering_
+             ? reinterpret_cast<ArgsVkBeginRendering*>(args)->render_area
+             : reinterpret_cast<ArgsVkBeginRenderPass*>(args)->render_area;
+}
+
+void DeferredCommandBuffer::FinishRenderAreaTracking() {
+  if (!render_area_tracking_) {
+    return;
+  }
+  render_area_tracking_ = false;
+  const uint8_t* stream_bytes = reinterpret_cast<const uint8_t*>(command_stream_.Data());
+  for (const auto& [rects_offset_bytes, rect_count] : tracked_clear_rects_) {
+    const auto* rects = reinterpret_cast<const VkClearRect*>(stream_bytes + rects_offset_bytes);
+    for (uint32_t i = 0; i < rect_count; ++i) {
+      ExtendTrackedRenderArea(rects[i].rect);
+    }
+  }
+  tracked_clear_rects_.clear();
+  VkRect2D& render_area = RenderAreaOfLastBegin();
+  // A pass with nothing drawn still needs a non-empty area.
+  render_area.extent.width = std::clamp(tracked_right_, 1u, tracked_render_area_limit_.width);
+  render_area.extent.height = std::clamp(tracked_bottom_, 1u, tracked_render_area_limit_.height);
 }
 
 size_t DeferredCommandBuffer::CmdHoistPoint() {
@@ -423,6 +479,7 @@ void DeferredCommandBuffer::CmdVkPipelineBarrier(
 
 void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering_info) {
   REX_ASSERT(rendering_info->pNext == nullptr);
+  FinishRenderAreaTracking();
 
   size_t arguments_size =
       rex::RoundUpPow2(sizeof(ArgsVkBeginRendering), alignof(VkRenderingAttachmentInfo));
@@ -458,6 +515,16 @@ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering
   if (rendering_info->pStencilAttachment) {
     std::memcpy(args_ptr + stencil_attachment_offset, rendering_info->pStencilAttachment,
                 sizeof(VkRenderingAttachmentInfo));
+  }
+  last_begin_args_offset_ = size_t(reinterpret_cast<uintmax_t*>(args_ptr) - command_stream_.Data());
+  last_begin_is_dynamic_rendering_ = true;
+  // A clear load op only clears inside the render area, so such a pass keeps its full area.
+  last_begin_has_clear_ = false;
+  for (u32 i = 0; i < rendering_info->colorAttachmentCount; ++i) {
+    last_begin_has_clear_ |= rendering_info->pColorAttachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+  }
+  for (const VkRenderingAttachmentInfo* a : {rendering_info->pDepthAttachment, rendering_info->pStencilAttachment}) {
+    last_begin_has_clear_ |= a && a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
   }
 }
 

@@ -117,6 +117,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   RenderPassKey GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
+  // DP mac port: the framebuffer row (exclusive) below which no render target
+  // bound by the last update owns EDRAM, UINT32_MAX if none is bound.
+  u32 GetLastUpdateOwnedMaxY() const;
   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,
                                          u32* color_attachment_count_out,
                                          VkRenderingAttachmentInfo* depth_attachment,

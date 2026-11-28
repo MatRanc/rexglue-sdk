@@ -54,6 +54,10 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(bool, hoist_texture_loads, true,
               "Untile textures before the current render pass when no draw in it has sampled them, "
               "instead of ending the render pass for every texture load");
+  REX_SETTING(bool, tight_render_area, true,
+              "Shrink each render target cache render pass to the area its draws and clears touch "
+              "instead of the whole EDRAM-sized framebuffer (tile-based GPUs load and store the "
+              "whole render area of every pass)");
   REX_SETTING(bool, threaded_submission, true,
               "Record Vulkan command buffers from deferred commands and submit them on a dedicated "
               "thread instead of the GPU command processor thread",

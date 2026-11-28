@@ -11,9 +11,12 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include <rex/assert.h>
@@ -68,6 +71,22 @@ class DeferredCommandBuffer {
     ExecuteStream(command_buffer, streams.main.data(), streams.main.size(), streams.hoisted.data());
   }
 
+  // DP mac port: a tile-based GPU (Apple, through MoltenVK) loads and stores
+  // the whole render area of every render pass, and the render target cache's
+  // framebuffers are as tall as the EDRAM - 2048 rows for a 720-row image,
+  // up to 8192 for narrow ones. When a tracked pass ends, its recorded render
+  // area is shrunk to the bottom-right corner of everything drawn in it (the
+  // dynamic scissor and viewport of each draw, further bounded by
+  // SetNextDrawMaxY, and the clear rectangles). Call right after the
+  // CmdVkBeginRendering / CmdVkBeginRenderPass of a pass whose draws all use
+  // the dynamic scissor and viewport.
+  // owned_max_y: rows the pass's render targets own (UINT32_MAX if unknown), the least a pass
+  // that begins with a clear keeps.
+  void TrackRenderAreaOfLastBegin(u32 owned_max_y = UINT32_MAX);
+  // For the render area tracking, the row (exclusive) below which the next
+  // draw changes nothing that is ever read, if known.
+  void SetNextDrawMaxY(uint32_t max_y) { next_draw_max_y_ = max_y; }
+
   size_t CmdHoistPoint();
   void SetWritingHoisted(bool hoisted) {
     write_stream_ = hoisted ? &hoisted_stream_ : &command_stream_;
@@ -83,6 +102,7 @@ class DeferredCommandBuffer {
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
                             VkSubpassContents contents) {
     REX_ASSERT(render_pass_begin->pNext == nullptr);
+    FinishRenderAreaTracking();
     size_t arguments_size = sizeof(ArgsVkBeginRenderPass);
     u32 clear_value_count = render_pass_begin->clearValueCount;
     size_t clear_values_offset = 0;
@@ -102,6 +122,11 @@ class DeferredCommandBuffer {
       std::memcpy(args_ptr + clear_values_offset, render_pass_begin->pClearValues,
                   sizeof(VkClearValue) * clear_value_count);
     }
+    last_begin_args_offset_ =
+        size_t(reinterpret_cast<uintmax_t*>(args_ptr) - command_stream_.Data());
+    last_begin_is_dynamic_rendering_ = false;
+    // Render pass load ops live in the VkRenderPass; clear values mean some attachment clears.
+    last_begin_has_clear_ = render_pass_begin->clearValueCount != 0;
   }
 
   void CmdVkBindDescriptorSets(VkPipelineBindPoint pipeline_bind_point, VkPipelineLayout layout,
@@ -183,6 +208,13 @@ class DeferredCommandBuffer {
     args.rect_count = rect_count;
     attachments_out = reinterpret_cast<VkClearAttachment*>(args_ptr + attachments_offset);
     rects_out = reinterpret_cast<VkClearRect*>(args_ptr + rects_offset);
+    if (render_area_tracking_) {
+      // The caller fills the rectangles after this returns - read them when
+      // the pass ends.
+      tracked_clear_rects_.emplace_back(
+          size_t(args_ptr - reinterpret_cast<uint8_t*>(command_stream_.Data())) + rects_offset,
+          rect_count);
+    }
   }
   void CmdVkClearAttachments(u32 attachment_count, const VkClearAttachment* attachments,
                              u32 rect_count, const VkClearRect* rects) {
@@ -318,6 +350,7 @@ class DeferredCommandBuffer {
     args.instance_count = instance_count;
     args.first_vertex = first_vertex;
     args.first_instance = first_instance;
+    ExtendTrackedRenderAreaByDraw();
   }
 
   void CmdVkDrawIndexed(u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset,
@@ -329,6 +362,7 @@ class DeferredCommandBuffer {
     args.first_index = first_index;
     args.vertex_offset = vertex_offset;
     args.first_instance = first_instance;
+    ExtendTrackedRenderAreaByDraw();
   }
 
   void CmdVkEndQuery(VkQueryPool query_pool, u32 query) {
@@ -338,11 +372,17 @@ class DeferredCommandBuffer {
     args.query = query;
   }
 
-  void CmdVkEndRenderPass() { WriteCommand(Command::kVkEndRenderPass, 0); }
+  void CmdVkEndRenderPass() {
+    FinishRenderAreaTracking();
+    WriteCommand(Command::kVkEndRenderPass, 0);
+  }
 
   // Requires VK_KHR_dynamic_rendering or Vulkan 1.3.
   void CmdVkBeginRendering(const VkRenderingInfo* rendering_info);
-  void CmdVkEndRendering() { WriteCommand(Command::kVkEndRendering, 0); }
+  void CmdVkEndRendering() {
+    FinishRenderAreaTracking();
+    WriteCommand(Command::kVkEndRendering, 0);
+  }
 
   void CmdVkResetQueryPool(VkQueryPool query_pool, u32 first_query, u32 query_count) {
     auto& args = *reinterpret_cast<ArgsVkResetQueryPool*>(
@@ -396,6 +436,10 @@ class DeferredCommandBuffer {
     args.first_scissor = first_scissor;
     args.scissor_count = scissor_count;
     std::memcpy(args_ptr + header_size, scissors, sizeof(VkRect2D) * scissor_count);
+    if (first_scissor == 0 && scissor_count) {
+      current_scissor_ = scissors[0];
+      current_scissor_known_ = true;
+    }
   }
 
   void CmdVkSetStencilCompareMask(VkStencilFaceFlags face_mask, u32 compare_mask) {
@@ -427,6 +471,10 @@ class DeferredCommandBuffer {
     args.first_viewport = first_viewport;
     args.viewport_count = viewport_count;
     std::memcpy(args_ptr + header_size, viewports, sizeof(VkViewport) * viewport_count);
+    if (first_viewport == 0 && viewport_count) {
+      current_viewport_ = viewports[0];
+      current_viewport_known_ = true;
+    }
   }
 
  private:
@@ -678,12 +726,62 @@ class DeferredCommandBuffer {
   void ExecuteStream(VkCommandBuffer command_buffer, const uintmax_t* stream,
                      size_t stream_remaining, const uintmax_t* hoisted_stream) const;
 
+  // Render area tracking (TrackRenderAreaOfLastBegin).
+  VkRect2D& RenderAreaOfLastBegin();
+  void ExtendTrackedRenderArea(const VkRect2D& rect) {
+    tracked_right_ = std::max(tracked_right_, uint32_t(rect.offset.x) + rect.extent.width);
+    tracked_bottom_ = std::max(tracked_bottom_, uint32_t(rect.offset.y) + rect.extent.height);
+  }
+  void ExtendTrackedRenderAreaByDraw() {
+    uint32_t draw_max_y = next_draw_max_y_;
+    next_draw_max_y_ = UINT32_MAX;
+    if (!render_area_tracking_) {
+      return;
+    }
+    if (!current_scissor_known_ || !current_viewport_known_) {
+      tracked_right_ = tracked_render_area_limit_.width;
+      tracked_bottom_ = tracked_render_area_limit_.height;
+      return;
+    }
+    // Primitives are also clipped to the viewport - rounded out, plus a pixel
+    // for line rasterization.
+    float viewport_right = current_viewport_.x + std::max(current_viewport_.width, 0.0f);
+    float viewport_bottom = current_viewport_.y + std::max(current_viewport_.height, 0.0f);
+    uint32_t right = uint32_t(current_scissor_.offset.x) + current_scissor_.extent.width;
+    uint32_t bottom = uint32_t(current_scissor_.offset.y) + current_scissor_.extent.height;
+    if (viewport_right < float(right)) {
+      right = uint32_t(std::max(std::ceil(viewport_right), 0.0f)) + 1;
+    }
+    if (viewport_bottom < float(bottom)) {
+      bottom = uint32_t(std::max(std::ceil(viewport_bottom), 0.0f)) + 1;
+    }
+    tracked_right_ = std::max(tracked_right_, right);
+    tracked_bottom_ = std::max(tracked_bottom_, std::min(bottom, draw_max_y));
+  }
+  void FinishRenderAreaTracking();
+
   const VulkanCommandProcessor& command_processor_;
 
   /** uintmax_t elements give uint64_t and pointer alignment to all structures. */
   Stream command_stream_;
   Stream hoisted_stream_;
   Stream* write_stream_ = &command_stream_;
+
+  // Offsets are in command_stream_ elements, except for the clear rectangles
+  // (bytes), since the stream may be reallocated while a pass is recorded.
+  size_t last_begin_args_offset_ = SIZE_MAX;
+  bool last_begin_is_dynamic_rendering_ = false;
+  bool last_begin_has_clear_ = false;
+  bool render_area_tracking_ = false;
+  VkExtent2D tracked_render_area_limit_ = {};
+  uint32_t tracked_right_ = 0;
+  uint32_t tracked_bottom_ = 0;
+  std::vector<std::pair<size_t, uint32_t>> tracked_clear_rects_;
+  VkRect2D current_scissor_ = {};
+  bool current_scissor_known_ = false;
+  VkViewport current_viewport_ = {};
+  bool current_viewport_known_ = false;
+  uint32_t next_draw_max_y_ = UINT32_MAX;
 };
 
 }  // namespace rex::gpu::vulkan

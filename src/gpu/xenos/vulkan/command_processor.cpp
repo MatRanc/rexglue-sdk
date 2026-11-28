@@ -3217,6 +3217,10 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     deferred_command_buffer_.CmdVkBeginRenderPass(&render_pass_begin_info,
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
+  // DP mac port: the dirty width / height from the TODO above.
+  if (GetVulkanSettings().tight_render_area.Get()) {
+    deferred_command_buffer_.TrackRenderAreaOfLastBegin(render_target_cache_->GetLastUpdateOwnedMaxY());
+  }
   in_render_pass_ = true;
 }
 
@@ -3312,6 +3316,9 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     render_pass_begin_info.pClearValues = nullptr;
     deferred_command_buffer_.CmdVkBeginRenderPass(&render_pass_begin_info,
                                                   VK_SUBPASS_CONTENTS_INLINE);
+  }
+  if (GetVulkanSettings().tight_render_area.Get()) {
+    deferred_command_buffer_.TrackRenderAreaOfLastBegin();
   }
   in_render_pass_ = true;
 }
@@ -4533,6 +4540,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     e.second += r.host_draw_vertex_count;
     perf_stats_.vtx_total += r.host_draw_vertex_count;
   }
+
+  // DP mac port: guest draws often leave the scissor at 8192x8192 and the host
+  // viewport is the whole framebuffer, so bound the render area by the rows
+  // the bound render targets own instead (the rest of them is never read).
+  if (host_render_targets_used && GetVulkanSettings().tight_render_area.Get()) {
+    deferred_command_buffer_.SetNextDrawMaxY(render_target_cache_->GetLastUpdateOwnedMaxY());
+  }
+
   if (primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
       shader_32bit_index_dma) {
