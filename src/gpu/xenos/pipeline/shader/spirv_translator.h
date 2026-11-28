@@ -359,6 +359,8 @@ class SPIRVShaderTranslator : public ShaderTranslator {
 
     // Lets the host compiler fuse multiply-adds in vertex shaders (not position invariant).
     bool vertex_contraction_allowed = false;
+    // gpu.xenos.fast_pixel_math.
+    bool fast_pixel_math = false;
   };
 
   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
@@ -712,6 +714,10 @@ class SPIRVShaderTranslator : public ShaderTranslator {
    * @return ID of the product, or +0 when an operand is 0.
    */
   spv::Id ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs, spv::Id operand_1_abs);
+  // Fast pixel math's multiply rule: replacement (+0 by default) where the value is NaN.
+  spv::Id ZeroIfNan(spv::Id value, spv::Id replacement = spv::NoResult);
+  // Fast pixel math is on for the shader being translated.
+  bool fast_pixel_math_ = false;
   /**
    * Conditionally discards the current fragment and changes the build point. Outstanding memory
    * exports are performed first.

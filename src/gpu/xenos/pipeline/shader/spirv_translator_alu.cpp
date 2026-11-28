@@ -25,6 +25,9 @@ namespace rex::gpu {
 spv::Id SPIRVShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs,
                                                       spv::Id operand_1_abs) {
   StartNewBlockIfTerminated();
+  if (fast_pixel_math_) {
+    return ZeroIfNan(value);
+  }
   int num_components = builder_->getNumComponents(value);
   REX_ASSERT(builder_->getNumComponents(operand_0_abs) == num_components);
   REX_ASSERT(builder_->getNumComponents(operand_1_abs) == num_components);
@@ -36,6 +39,18 @@ spv::Id SPIRVShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value, spv::Id ope
                                                            operand_0_abs, operand_1_abs),
                             const_float_vectors_0[num_components - 1]),
       const_float_vectors_0[num_components - 1], value);
+}
+
+spv::Id SPIRVShaderTranslator::ZeroIfNan(spv::Id value, spv::Id replacement) {
+  // A NaN product stands for the 0 * Inf (or 0 * NaN) that the multiply rule makes 0, so it is
+  // checked after the multiply instead of testing the operands before it, which leaves
+  // multiply-adds free to fuse. Plain IEEE products are not enough: 0 * Inf = NaN smeared motion
+  // blur in Forza Horizon (pinyon-shift #403).
+  int num_components = builder_->getNumComponents(value);
+  return builder_->createTriOp(
+      spv::OpSelect, type_float_vectors[num_components - 1],
+      builder_->createUnaryOp(spv::OpIsNan, type_bool_vectors[num_components - 1], value),
+      replacement != spv::NoResult ? replacement : const_float_vectors_0[num_components - 1], value);
 }
 
 void SPIRVShaderTranslator::KillPixel(spv::Id condition,
@@ -170,7 +185,7 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
       u32 multiplicands_different =
           used_result_components &
           ~instr.vector_operands[0].GetIdenticalComponents(instr.vector_operands[1]);
-      if (multiplicands_different) {
+      if (multiplicands_different && !fast_pixel_math_) {
         spv::Id different_operands[2] = {multiplicands[0], multiplicands[1]};
         spv::Id different_result = result;
         u32 different_count = rex::BitCount(multiplicands_different);
@@ -242,10 +257,15 @@ spv::Id SPIRVShaderTranslator::ProcessVectorALUOperation(const ParsedALUInstruct
         }
       }
       if (instr.vector_opcode == xenos::ucode::AluVectorOpcode::kMad) {
-        result = builder_->CreateNoContractionBinOp(
-            spv::OpFAdd, result_type, result,
-            GetOperandComponents(operand_storage[2], instr.vector_operands[2],
-                                 used_result_components));
+        spv::Id addend =
+            GetOperandComponents(operand_storage[2], instr.vector_operands[2], used_result_components);
+        result = builder_->CreateNoContractionBinOp(spv::OpFAdd, result_type, result, addend);
+        if (multiplicands_different && fast_pixel_math_) {
+          // After the add so it can still fuse: a NaN sum from 0 * Inf is the addend alone.
+          result = ZeroIfNan(result, addend);
+        }
+      } else if (multiplicands_different && fast_pixel_math_) {
+        result = ZeroIfNan(result);
       }
       return result;
     }

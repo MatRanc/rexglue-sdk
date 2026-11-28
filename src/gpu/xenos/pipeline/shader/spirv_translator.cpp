@@ -176,6 +176,12 @@ void SPIRVShaderTranslator::StartTranslation() {
   builder_->SetNoContraction(IsPixelShader()
                                  ? !GetSPIRVShaderModification().pixel.contraction_allowed
                                  : !features_.vertex_contraction_allowed);
+  // Ported from arcanite24/shiftglue-sdk c8dc02c + c057fb2 (Pinyon Shift): depth and memory
+  // writers stay exact so results match across passes.
+  fast_pixel_math_ = features_.fast_pixel_math && IsPixelShader() &&
+                     GetSPIRVShaderModification().pixel.contraction_allowed &&
+                     !GetCurrentShader().IsDepthWritten() &&
+                     !GetCurrentShader().GetMemExportEMWritten();
 
   builder_->addCapability(IsSPIRVTessEvalShader() ? spv::CapabilityTessellation
                                                   : spv::CapabilityShader);

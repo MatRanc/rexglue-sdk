@@ -98,6 +98,7 @@ bool VulkanPipelineCache::Initialize() {
   SPIRVShaderTranslator::Features translator_features(vulkan_device);
   translator_features.vertex_contraction_allowed =
       command_processor_.GetXenosSettings().vertex_shader_contraction.Get();
+  translator_features.fast_pixel_math = command_processor_.GetXenosSettings().fast_pixel_math.Get();
   shader_translator_ = std::make_unique<SPIRVShaderTranslator>(
       translator_features,
       render_target_cache_.IsMSAA2xAttachmentsSupported(),

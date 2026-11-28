@@ -79,6 +79,11 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, readback_memexport_fast, true,
               "Use fast double buffered memexport readback when possible, with automatic fallback "
               "to full synchronous readback");
+  REX_SETTING(bool, fast_pixel_math, false,
+              "In pixel shaders that write neither depth nor memory, apply the Direct3D 9 multiply "
+              "rule (0 * anything = 0) only to products that come out NaN, so multiply-adds can "
+              "fuse. A NaN operand times a nonzero one also gives 0",
+              kRestart);
   REX_SETTING(bool, vertex_shader_contraction, false,
               "Allow fused multiply-add in translated vertex shaders. Much faster on MoltenVK, but "
               "positions may differ slightly between passes (possible z-fighting)",
