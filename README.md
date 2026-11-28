@@ -39,8 +39,11 @@
 > **Diagnostics:** `f489d1d8` logs a `WAIT_REG_MEM` that stays unsatisfied for over 3 s, and `13212174` logs the draw
 > count for each primitive type.
 >
-> **Ported from others:** `9b8f1dde` (rexglue-sdk#533), `5f4916b0`
-> (rexglue-sdk#540 and #529), and `0a3df412` (FH1-ReImagined SDK patches 0080 and 0049). Credit
+> **Ported from others** (fixes that live in independent forks because they don't land upstream):
+> - `661fa84f` tight render areas: Jenaro Ramirez, [jenaror/rexglue-sdk](https://github.com/jenaror/rexglue-sdk) `a39feba9`
+>   (Deadly Premonition macOS), plus our fix for passes that begin with a clear. MW2012 on M1: 31 -> 36 fps.
+> - `9b8f1dde` (rexglue-sdk#533 by @datamothra), `5f4916b0`
+> (rexglue-sdk#540 by @im-tyler and #529 by @wolfiesch, both closed upstream), and `0a3df412` (FH1-ReImagined SDK patches 0080 and 0049). Credit
 > belongs to their authors.
 >
 > `744ac4a9` still contains temporary profiling toggles (`/tmp/mw_skip`), which do nothing by default.
