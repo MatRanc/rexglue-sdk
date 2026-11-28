@@ -1,6 +1,50 @@
 > [!CAUTION]
 > ReXGlue is in early development. Expect things to break and the public API to change between releases.
 
+> [!NOTE]
+> ## About this fork
+>
+> This fork carries fixes and macOS performance work that upstream ReXGlue cannot merge.
+> Upstream's [contributing guide](https://github.com/rexglue/rexglue-sdk/blob/development/docs/site/pages/contributing.md#ai-policy)
+> declines any commit written or co-written with AI, and this work was made with AI help.
+> That is upstream's call to make, and we respect it. We also think it is a mistake:
+> it leaves working fixes spread across forks, where every project that needs them has
+> to find them and port them again.
+>
+> So here they are, in the open. They are on the `nfsmw-v011` branch, based on v0.11.0,
+> and they were tested with Need for Speed: Most Wanted (2012) on an Apple M1 (MoltenVK). Anyone may
+> inspect, test, or take them.
+>
+> **Fixes (apply to all platforms unless noted)**
+> - `215055fb` codegen: a later `addi` was added again to a jump-table or base address
+>   whose low half was already applied.
+> - `2c1e0b14` gpu (Vulkan): the 4x MSAA depth fast resolve read the wrong samples for
+>   pixels 20–23 of each tile, which put garbage into depth at 1x.
+> - `db805e5f` memory (macOS, Linux): unlink the guest-memory shm object right after
+>   creating it, so a crash does not leave it behind.
+> - `a5dbe319` kernel: find a recompiled module loaded by a relative path. Upstream has
+>   since fixed this its own way (`4dd9c9c1`).
+>
+> **Performance**
+> - `744ac4a9` `gpu.xenos.vertex_shader_contraction` (opt-in): drops NoContraction
+>   from vertex shaders. On MoltenVK it made every vertex-shader multiply and add a
+>   non-inlined `optnone` call. About +25% fps on M1.
+> - `744ac4a9` direct resolve: 8888 color and D24 depth resolves are written straight
+>   into the texture that owns the memory, by compute. Aliased memory is written through.
+> - `744ac4a9` `gpu.vulkan.hoist_texture_loads`: texture untiles move out of render
+>   passes to the hoist point, so they no longer break the pass.
+> - `3fe2e44e`, `4a9d5442`, `760fafdf`: bulk type-0 register writes, a lock-free
+>   shared-memory validity check, and one memcpy per run of used float constants.
+>
+> **Diagnostics:** `f489d1d8` logs a `WAIT_REG_MEM` that stays unsatisfied for over 3 s, and `13212174` logs the draw
+> count for each primitive type.
+>
+> **Ported from others:** `9b8f1dde` (rexglue-sdk#533), `5f4916b0`
+> (rexglue-sdk#540 and #529), and `0a3df412` (FH1-ReImagined SDK patches 0080 and 0049). Credit
+> belongs to their authors.
+>
+> `744ac4a9` still contains temporary profiling toggles (`/tmp/mw_skip`), which do nothing by default.
+
 <h1 align="center">
   <br>
   <a href="https://github.com/rexglue/rexglue-sdk">
