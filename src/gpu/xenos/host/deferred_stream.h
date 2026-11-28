@@ -42,9 +42,17 @@ class DeferredStream {
   /** Discards every command and keeps the capacity. */
   void Clear() { stream_.clear(); }
 
+  void Resize(size_t size) { stream_.resize(size); }
+
+  uintmax_t* Data() { return stream_.data(); }
+
   const uintmax_t* Data() const { return stream_.data(); }
 
   size_t Size() const { return stream_.size(); }
+
+  std::vector<uintmax_t>& Vector() { return stream_; }
+
+  const std::vector<uintmax_t>& Vector() const { return stream_; }
 
   /**
    * Appends a header and room for its arguments.

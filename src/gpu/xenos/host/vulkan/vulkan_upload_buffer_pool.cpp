@@ -22,12 +22,14 @@ namespace vulkan {
 
 VulkanUploadBufferPool::VulkanUploadBufferPool(const VulkanDevice* const vulkan_device,
                                                const VkBufferUsageFlags usage,
-                                               const size_t page_size)
+                                               const size_t page_size,
+                                               const size_t extra_tail_bytes)
     : GraphicsUploadBufferPool(static_cast<size_t>(
           rex::RoundUpNonZero(static_cast<VkDeviceSize>(page_size),
                               vulkan_device->GetProperties().nonCoherentAtomSize))),
       vulkan_device_(vulkan_device),
-      usage_(usage) {}
+      usage_(usage),
+      extra_tail_bytes_(extra_tail_bytes) {}
 
 u8* VulkanUploadBufferPool::Request(u64 submission_index, size_t size, size_t alignment,
                                     VkBuffer& buffer_out, VkDeviceSize& offset_out) {
@@ -66,18 +68,20 @@ std::unique_ptr<GraphicsUploadBufferPool::Page> VulkanUploadBufferPool::CreatePa
   const VulkanDevice::Functions& dfn = vulkan_device_->GetFunctions();
   const VkDevice device = vulkan_device_->GetDevice();
 
+  const VkDeviceSize requested_buffer_size = static_cast<VkDeviceSize>(page_size_ + extra_tail_bytes_);
   VkBufferCreateInfo buffer_create_info;
   buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   buffer_create_info.pNext = nullptr;
   buffer_create_info.flags = 0;
-  buffer_create_info.size = static_cast<VkDeviceSize>(page_size_);
+  buffer_create_info.size = requested_buffer_size;
   buffer_create_info.usage = usage_;
   buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   buffer_create_info.queueFamilyIndexCount = 0;
   buffer_create_info.pQueueFamilyIndices = nullptr;
   VkBuffer buffer;
   if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer) != VK_SUCCESS) {
-    REXUI_FAIL(nullptr, "Failed to create a Vulkan upload buffer with {} bytes", page_size_);
+    REXUI_FAIL(nullptr, "Failed to create a Vulkan upload buffer with {} bytes",
+               requested_buffer_size);
   }
 
   if (memory_type_ == kMemoryTypeUnknown) {
@@ -89,13 +93,13 @@ std::unique_ptr<GraphicsUploadBufferPool::Page> VulkanUploadBufferPool::CreatePa
       REXUI_ERROR(
           "No host-visible memory types can store a Vulkan upload buffer with "
           "{} bytes",
-          page_size_);
+          requested_buffer_size);
       memory_type_ = kMemoryTypeUnavailable;
       dfn.vkDestroyBuffer(device, buffer, nullptr);
       return nullptr;
     }
     allocation_size_ = memory_requirements.size;
-    if (allocation_size_ > page_size_) {
+    if (extra_tail_bytes_ == 0 && allocation_size_ > page_size_) {
       // Occupy the allocation padding unless that needs more memory.
       buffer_create_info.size = allocation_size_;
       VkBuffer buffer_expanded;

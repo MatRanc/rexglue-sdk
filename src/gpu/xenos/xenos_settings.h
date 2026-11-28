@@ -79,6 +79,12 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, readback_memexport_fast, true,
               "Use fast double buffered memexport readback when possible, with automatic fallback "
               "to full synchronous readback");
+  REX_SETTING(bool, vertex_shader_contraction, false,
+              "Allow fused multiply-add in translated vertex shaders. Much faster on MoltenVK, but "
+              "positions may differ slightly between passes (possible z-fighting)",
+              kRestart);
+  REX_SETTING(bool, force_depth_clamp, false,
+              "Force depth clamping for all draws when supported by the GPU");
   REX_SETTING(
       bool, async_shader_compilation, true,
       "Compile shaders and create pipelines asynchronously in background threads. This reduces "

@@ -135,7 +135,8 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    */
   virtual bool Update(bool is_rasterization_done,
                       xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-                      u32 normalized_color_mask, const Shader& vertex_shader);
+                      u32 normalized_color_mask, const Shader& vertex_shader,
+                      bool pixel_shader_kills_pixels = true);
 
   /**
    * Returns a mask where bit 0 is set when a depth render target is bound on the host and bits 1
@@ -485,6 +486,25 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
                                             RenderTarget*& color_render_target_out,
                                             std::vector<Transfer>& color_transfers_out);
 
+  /**
+   * Detects D3D9's Xbox 360 4x MSAA fast depth+stencil clear of a 1x MSAA depth buffer and
+   * prepares an equivalent tile-exact 1x MSAA depth+stencil clear, avoiding 1x<->4x MSAA
+   * ownership transfer render passes.
+   */
+  bool PrepareHostRenderTargetsFast4xDepthClearAs1x(
+      bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+      u32 normalized_color_mask, const Shader& vertex_shader, bool pixel_shader_kills_pixels,
+      bool pixel_shader_writes_depth, Transfer::Rectangle& clear_rectangle_out,
+      RenderTarget*& depth_render_target_out, std::vector<Transfer>& depth_transfers_out,
+      u64& clear_value_out);
+
+  /**
+   * Returns true if rect (starting at (0,0) with full RT width) covers every EDRAM tile currently
+   * owned by key, so a full-attachment VK_ATTACHMENT_LOAD_OP_CLEAR is hardware-exact.
+   */
+  bool DoesRectCoverAllOwnedTiles(RenderTargetKey key, const Transfer::Rectangle& rect,
+                                  bool allow_trailing_partial_tile_col = false) const;
+
   virtual void RequestPixelShaderInterlockBarrier() {}
 
   /** Clears the ownership ranges after a barrier committed interlocked writes to all EDRAM. */
@@ -603,6 +623,15 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
   RenderTarget* last_update_accumulated_render_targets_[1 + xenos::kMaxColorRenderTargets];
   /** When false, the next update resets the accumulated render targets to the used ones. */
   bool are_accumulated_render_targets_valid_ = false;
+  u32 last_update_fast_pitch_tiles_ = 0;
+  xenos::MSAASamples last_update_fast_msaa_ = xenos::MSAASamples::k1X;
+  u32 last_update_fast_used_bits_ = 0;
+  u32 last_update_fast_rts_64bpp_ = 0;
+  u32 last_update_fast_height_used_ = 0;
+  u32 last_update_fast_bases_[1 + xenos::kMaxColorRenderTargets] = {};
+  u32 last_update_fast_formats_[1 + xenos::kMaxColorRenderTargets] = {};
+  u64 ownership_generation_ = 0;
+  u64 last_update_fast_ownership_generation_ = UINT64_MAX;
   /** Transfer sources for each render target after an update, grouped by source. */
   std::vector<Transfer> last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
 };

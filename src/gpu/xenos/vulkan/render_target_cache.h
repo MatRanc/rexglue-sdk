@@ -108,14 +108,19 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                u32& written_length_out);
 
   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-              u32 normalized_color_mask, const Shader& vertex_shader) override;
+              u32 normalized_color_mask, const Shader& vertex_shader,
+              bool pixel_shader_kills_pixels = true) override;
+  bool TryFast4xDepthClearAs1x(bool is_rasterization_done,
+                               xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                               u32 normalized_color_mask, const Shader& vertex_shader,
+                               bool pixel_shader_kills_pixels, bool pixel_shader_writes_depth);
   RenderPassKey GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,
                                          u32* color_attachment_count_out,
                                          VkRenderingAttachmentInfo* depth_attachment,
-                                         VkRenderingAttachmentInfo* stencil_attachment) const;
+                                         VkRenderingAttachmentInfo* stencil_attachment);
 
   /**
    * Reports whether R16G16_SNORM is used, which covers -1 to 1 rather than the needed -32 to 32.
@@ -254,6 +259,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       EDRAMBufferModificationStatus::kUnmodified;
   VkDescriptorPool edram_storage_buffer_descriptor_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet edram_storage_buffer_descriptor_set_;
+  VkDescriptorSet resolve_copy_shared_memory_descriptor_set_ = VK_NULL_HANDLE;
+  VkBuffer resolve_copy_shared_memory_buffer_ = VK_NULL_HANDLE;
 
   VkPipelineLayout resolve_copy_pipeline_layout_ = VK_NULL_HANDLE;
   static const ResolveCopyShaderCode
@@ -312,6 +319,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       return view_color_transfer_separate_ != VK_NULL_HANDLE ? view_color_transfer_separate_
                                                              : view_depth_color_;
     }
+    bool HasPendingClear() const { return has_pending_clear_; }
+    const VkClearValue& GetPendingClearValue() const { return pending_clear_value_; }
+    void SetPendingClear(const VkClearValue& value) {
+      pending_clear_value_ = value;
+      has_pending_clear_ = true;
+    }
+    void ClearPendingClear() { has_pending_clear_ = false; }
     VkDescriptorSet GetDescriptorSetTransferSource() const {
       gpu::vulkan::SingleLayoutDescriptorSetPool& descriptor_set_pool =
           GetKey().is_depth ? *render_target_cache_.descriptor_set_pool_sampled_image_x2_
@@ -369,6 +383,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     VkImageLayout current_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 
     u32 temporary_sort_index_ = 0;
+    bool has_pending_clear_ = false;
+    VkClearValue pending_clear_value_ = {};
   };
 
   struct FramebufferKey {
@@ -775,6 +791,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    * @param render_target_count Length of the render_targets and render_target_transfers arrays.
    * @param render_targets Render target pointers, each of which may be null.
    */
+  void FlushPendingClear(VulkanRenderTarget& vulkan_rt);
   void PerformTransfersAndResolveClears(
       u32 render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,
@@ -862,8 +879,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::vector<DumpInvocation> dump_invocations_;
   std::vector<ResolveCopyDispatch> direct_resolve_dispatches_;
   u64 direct_resolve_attempt_count_ = 0;
-  u64 direct_resolve_success_count_ = 0;
-  u64 direct_resolve_fallback_count_ = 0;
+  [[maybe_unused]] u64 direct_resolve_success_count_ = 0;
+  [[maybe_unused]] u64 direct_resolve_fallback_count_ = 0;
 
   VkRenderPass fsi_render_pass_ = VK_NULL_HANDLE;
   Framebuffer fsi_framebuffer_;

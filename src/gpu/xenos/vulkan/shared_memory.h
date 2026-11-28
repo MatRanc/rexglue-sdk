@@ -53,6 +53,15 @@ class VulkanSharedMemory : public SharedMemory {
 
   VkBuffer GetBuffer() const { return buffer_; }
 
+  /** Whether compute can read the buffer at the current render pass's hoist point. */
+  bool IsReadyForHoistedRead() const {
+    return last_usage_ == Usage::kRead && !last_written_range_.second;
+  }
+  /** Commands were appended to the hoisted stream, so the next hoisted upload must not truncate. */
+  void BreakHoistedUploadBarrierReuse() { hoist_render_pass_serial_ = 0; }
+
+  using SharedMemory::GetPageSizeLog2;
+
  protected:
   bool AllocateSparseHostGPUMemoryRange(u32 offset_allocations, u32 length_allocations) override;
 
@@ -61,6 +70,7 @@ class VulkanSharedMemory : public SharedMemory {
  private:
   void GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,
                      VkAccessFlags& access_mask) const;
+  void WriteUsageBarrier(Usage from, Usage to);
 
   VulkanCommandProcessor& command_processor_;
   VkPipelineStageFlags guest_shader_pipeline_stages_;
@@ -72,6 +82,9 @@ class VulkanSharedMemory : public SharedMemory {
 
   Usage last_usage_;
   std::pair<u32, u32> last_written_range_;
+
+  u64 hoist_render_pass_serial_ = 0;
+  size_t hoist_closing_barrier_offset_ = 0;
 
   std::unique_ptr<gpu::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
   std::vector<VkBufferCopy> upload_regions_;

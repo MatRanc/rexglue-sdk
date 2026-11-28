@@ -446,13 +446,13 @@ bool VulkanRenderTargetCache::Initialize(u32 shared_memory_binding_count) {
   edram_buffer_modification_status_ = EDRAMBufferModificationStatus::kUnmodified;
   VkDescriptorPoolSize edram_storage_buffer_descriptor_pool_size;
   edram_storage_buffer_descriptor_pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  edram_storage_buffer_descriptor_pool_size.descriptorCount = 1;
+  edram_storage_buffer_descriptor_pool_size.descriptorCount = 2;
   VkDescriptorPoolCreateInfo edram_storage_buffer_descriptor_pool_create_info;
   edram_storage_buffer_descriptor_pool_create_info.sType =
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   edram_storage_buffer_descriptor_pool_create_info.pNext = nullptr;
   edram_storage_buffer_descriptor_pool_create_info.flags = 0;
-  edram_storage_buffer_descriptor_pool_create_info.maxSets = 1;
+  edram_storage_buffer_descriptor_pool_create_info.maxSets = 2;
   edram_storage_buffer_descriptor_pool_create_info.poolSizeCount = 1;
   edram_storage_buffer_descriptor_pool_create_info.pPoolSizes =
       &edram_storage_buffer_descriptor_pool_size;
@@ -992,6 +992,8 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
 
   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
                                              edram_storage_buffer_descriptor_pool_);
+  resolve_copy_shared_memory_descriptor_set_ = VK_NULL_HANDLE;
+  resolve_copy_shared_memory_buffer_ = VK_NULL_HANDLE;
   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, edram_buffer_);
   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, edram_buffer_memory_);
 
@@ -1062,6 +1064,14 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
     return true;
   }
+  // TEMP timing: 'c' skips small 16_16_16_16 color resolves, 'a' skips every resolve.
+  if (MwSkip('a') ||
+      (MwSkip('c') && !resolve_info.IsCopyingDepth() &&
+       static_cast<xenos::ColorRenderTargetFormat>(resolve_info.color_edram_info.format) ==
+           xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+       resolve_info.coordinate_info.width_div_8 * 8 <= 256)) {
+    return true;
+  }
 
   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
@@ -1079,26 +1089,165 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
     if (copy_shader != draw_state::ResolveCopyShaderIndex::kUnknown) {
       const draw_state::ResolveCopyShaderTraits& copy_shader_info =
           draw_state::kResolveCopyShaderInfo[static_cast<size_t>(copy_shader)];
-      bool direct_resolved = false;
-      if (GetPath() == Path::kHostRenderTargets) {
-        if (command_processor_.GetXenosSettings().direct_host_resolve.Get()) {
-          direct_resolved = TryDirectResolve(resolve_info, copy_shader, draw_resolution_scaled);
-          if (direct_resolved) {
-            ++direct_resolve_success_count_;
-          } else {
-            ++direct_resolve_fallback_count_;
+      bool direct_copied_to_texture = false;
+      bool direct_aliased = false;
+      void* direct_aliased_target = nullptr;
+      if (GetPath() == Path::kHostRenderTargets && !draw_resolution_scaled &&
+          GetXenosSettings().readback_resolve.Get() == "none" &&
+          resolve_info.rb_copy_control.copy_sample_select == xenos::CopySampleSelect::k0 &&
+          resolve_info.copy_dest_info.copy_dest_exp_bias == 0 &&
+          !resolve_info.copy_dest_info.copy_dest_array) {
+        // The plain image copy needs an exact match; the 8888 compute path handles R/B swap,
+        // destination offsets and destinations inside a texture.
+        const bool plain_copy_ok = !resolve_info.copy_dest_info.copy_dest_swap &&
+                                   resolve_info.copy_dest_coordinate_info.offset_x_div_8 == 0 &&
+                                   resolve_info.copy_dest_coordinate_info.offset_y_div_8 == 0 &&
+                                   (resolve_info.copy_dest_base & 0xFFFu) == 0;
+        u32 dump_base, dump_row_length_used, dump_rows, dump_pitch;
+        resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+        GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
+                                       dump_rectangles_);
+        if (resolve_info.IsCopyingDepth()) {  // TEMP diag
+          static u32 logged = 0;
+          if (logged < 6 && resolve_info.coordinate_info.width_div_8 >= 128) {
+            ++logged;
+            std::string d;
+            for (auto& r : dump_rectangles_) {
+              auto k = r.render_target->GetKey();
+              d += std::format(" [depth{} fmt{} m{} rowfirst{} rows{}/{} start{} end{}/{}]", bool(k.is_depth),
+                               u32(k.resource_format), u32(k.msaa_samples), r.row_first, r.rows,
+                               dump_rows, r.row_first_start, r.row_last_end, dump_row_length_used);
+            }
+            REXGPU_INFO("[depth-resolve] {}x{} rects{}{}", resolve_info.coordinate_info.width_div_8 * 8,
+                        resolve_info.height_div_8 * 8, dump_rectangles_.size(), d);
           }
         }
-        if (!direct_resolved) {
-          u32 dump_base;
-          u32 dump_row_length_used;
-          u32 dump_rows;
-          u32 dump_pitch;
-          resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
-          if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
-            REXGPU_FAIL(false,
-                        "VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+        if (dump_rectangles_.size() == 1) {
+          const ResolveCopyDumpRectangle& rect = dump_rectangles_.front();
+          auto* src_rt = static_cast<VulkanRenderTarget*>(rect.render_target);
+          if (src_rt && rect.row_first == 0 && rect.rows == dump_rows &&
+              rect.row_first_start == 0 && rect.row_last_end == dump_row_length_used) {
+            RenderTargetKey src_key = src_rt->GetKey();
+            if (src_key.is_depth == resolve_info.IsCopyingDepth() &&
+                src_key.msaa_samples == xenos::MSAASamples::k1X) {
+              u32 src_pitch_tiles = src_key.GetPitchTiles();
+              u32 base_offset_tiles =
+                  ((resolve_info.IsCopyingDepth() ? resolve_info.depth_edram_info.base_tiles
+                                                  : resolve_info.color_edram_info.base_tiles) -
+                   src_key.base_tiles) &
+                  (xenos::kEDRAMTileCount - 1);
+              u32 base_offset_rows = base_offset_tiles / src_pitch_tiles;
+              u32 base_offset_cols = base_offset_tiles - base_offset_rows * src_pitch_tiles;
+              u32 tile_w = xenos::kEDRAMTileWidthSamples >> static_cast<u32>(src_key.Is64bpp());
+              u32 src_x =
+                  base_offset_cols * tile_w +
+                  (static_cast<u32>(resolve_info.coordinate_info.edram_offset_x_div_8) << 3);
+              u32 src_y =
+                  base_offset_rows * xenos::kEDRAMTileHeightSamples +
+                  (static_cast<u32>(resolve_info.coordinate_info.edram_offset_y_div_8) << 3);
+              u32 copy_w = static_cast<u32>(resolve_info.coordinate_info.width_div_8) << 3;
+              u32 copy_h = resolve_info.height_div_8 << 3;
+              u32 src_rt_w = src_key.GetWidth();
+              u32 src_rt_h =
+                  GetRenderTargetHeight(src_key.pitch_tiles_at_32bpp, xenos::MSAASamples::k1X);
+              if (src_x + copy_w <= src_rt_w && src_y + copy_h <= src_rt_h) {
+                FlushPendingClear(*src_rt);
+                VkPipelineStageFlags src_stage = src_rt->GetCurrentStageMask();
+                VkAccessFlags src_access = src_rt->GetCurrentAccessMask();
+                VkImageLayout src_layout = src_rt->GetCurrentLayout();
+                const bool is_d24 =
+                    src_key.is_depth &&
+                    src_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24S8 &&
+                    static_cast<u32>(resolve_info.copy_dest_info.copy_dest_format) ==
+                        static_cast<u32>(xenos::TextureFormat::k_24_8);
+                const bool is_8888 =
+                    !src_key.is_depth &&
+                    src_key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
+                    resolve_info.copy_dest_info.copy_dest_format ==
+                        xenos::ColorFormat::k_8_8_8_8;
+                if ((plain_copy_ok && !src_key.is_depth &&
+                     texture_cache.TryDirectResolveFromColorImage(
+                         resolve_info.copy_dest_base, resolve_info.copy_dest_info.copy_dest_format,
+                         src_key.GetColorFormat(), src_rt->GetImage(),
+                         GetColorVulkanFormat(src_key.GetColorFormat()), src_x, src_y, copy_w,
+                         copy_h, src_stage, src_access, src_layout)) ||
+                    ((is_8888 || is_d24) && !MwSkip('D') && !(is_d24 && MwSkip('Z')) &&
+                     texture_cache.TryDirectResolve8888ToTexture(
+                         resolve_info.copy_dest_base, resolve_info.copy_dest_extent_start,
+                         resolve_info.copy_dest_extent_length,
+                         resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5,
+                         resolve_info.copy_dest_coordinate_info.offset_x_div_8 << 3,
+                         resolve_info.copy_dest_coordinate_info.offset_y_div_8 << 3,
+                         static_cast<u32>(resolve_info.copy_dest_info.copy_dest_endian),
+                         resolve_info.copy_dest_info.copy_dest_swap != 0, src_rt->GetImage(),
+                         src_rt->GetDescriptorSetTransferSource(),
+                         is_d24 ? descriptor_set_layout_sampled_image_x2_
+                                : descriptor_set_layout_sampled_image_,
+                         src_x, src_y, copy_w, copy_h, src_stage, src_access, src_layout,
+                         direct_aliased, direct_aliased_target, is_d24))) {
+                  src_rt->SetUsage(src_stage, src_access, src_layout);
+                  written_address_out = resolve_info.copy_dest_extent_start;
+                  written_length_out = resolve_info.copy_dest_extent_length;
+                  copied = true;
+                  direct_copied_to_texture = !direct_aliased;
+                }
+              }
+            }
           }
+        }
+      }
+      if (MwSkip('H')) {  // TEMP: resolve shape histogram (echo H > /tmp/mw_skip)
+        static std::unordered_map<std::string, u32> hist;
+        static u32 calls = 0;
+        u32 db, drl, dr, dp;
+        resolve_info.GetCopyEDRAMTileSpan(db, drl, dr, dp);
+        GetResolveCopyRectanglesToDump(db, drl, dr, dp, dump_rectangles_);
+        std::string rts;
+        for (auto& r : dump_rectangles_) {
+          auto k = r.render_target->GetKey();
+          rts += std::format("{}{}:m{}:{}x{} ", k.is_depth ? 'D' : 'C', static_cast<u32>(k.resource_format),
+                             1 << static_cast<u32>(k.msaa_samples), k.GetWidth(),
+                             GetRenderTargetHeight(k.pitch_tiles_at_32bpp, k.msaa_samples));
+        }
+        ++hist[std::format("{} {} dst{} {}x{} smp{} exp{} sw{} off{},{} | {}",
+                           direct_copied_to_texture ? "DIRECT" : "slow",
+                           resolve_info.IsCopyingDepth() ? "depth" : "color",
+                           static_cast<u32>(resolve_info.copy_dest_info.copy_dest_format),
+                           resolve_info.coordinate_info.width_div_8 * 8,
+                           resolve_info.height_div_8 * 8,
+                           static_cast<u32>(resolve_info.rb_copy_control.copy_sample_select),
+                           static_cast<i32>(resolve_info.copy_dest_info.copy_dest_exp_bias),
+                           static_cast<u32>(resolve_info.copy_dest_info.copy_dest_swap),
+                           static_cast<u32>(resolve_info.copy_dest_coordinate_info.offset_x_div_8),
+                           static_cast<u32>(resolve_info.copy_dest_coordinate_info.offset_y_div_8),
+                           rts + texture_cache.DebugDescribeTexturesAt(resolve_info.copy_dest_base))];
+        if (++calls % 8000 == 0) {
+          std::vector<std::pair<u32, std::string>> v;
+          for (auto& [k, n] : hist) v.push_back({n, k});
+          std::sort(v.rbegin(), v.rend());
+          std::string out;
+          for (size_t j = 0; j < v.size() && j < 25; ++j)
+            out += std::format("\n  {:5} {}", v[j].first, v[j].second);
+          std::string fr;
+          for (u32 q = 0; q < 24; ++q) {
+            if (texture_cache.direct_resolve_fail_[q]) fr += std::format(" r{}={}", q, texture_cache.direct_resolve_fail_[q]);
+            texture_cache.direct_resolve_fail_[q] = 0;
+          }
+          out += "\n  8888 direct fail reasons:" + fr;
+          REXGPU_INFO("[resolve-hist] last 8000 resolves:{}", out);
+          hist.clear();
+        }
+      }
+      if (!direct_copied_to_texture) {
+      if (GetPath() == Path::kHostRenderTargets) {
+        u32 dump_base;
+        u32 dump_row_length_used;
+        u32 dump_rows;
+        u32 dump_pitch;
+        resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+        if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
+          REXGPU_FAIL(false,
+                      "VulkanRenderTargetCache: Failed to dump host render targets for resolve");
         }
       }
 
@@ -1136,28 +1285,72 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
             "VulkanRenderTargetCache: Failed to obtain the resolve destination "
             "memory region");
       } else {
-        VkDescriptorSet descriptor_set_dest = command_processor_.AllocateSingleTransientDescriptor(
-            VulkanCommandProcessor::SingleTransientDescriptorLayout ::kStorageBufferCompute);
+        VkDescriptorSet descriptor_set_dest = VK_NULL_HANDLE;
+        VkDeviceSize descriptor_dest_offset = 0;
+        if (!draw_resolution_scaled) {
+          VkBuffer sm_buf = shared_memory.GetBuffer();
+          if (resolve_copy_shared_memory_descriptor_set_ == VK_NULL_HANDLE &&
+              edram_storage_buffer_descriptor_pool_ != VK_NULL_HANDLE) {
+            VkDescriptorSetLayout dest_layout =
+                command_processor_.GetSingleTransientDescriptorLayout(
+                    VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferCompute);
+            VkDescriptorSetAllocateInfo alloc_info = {};
+            alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            alloc_info.descriptorPool = edram_storage_buffer_descriptor_pool_;
+            alloc_info.descriptorSetCount = 1;
+            alloc_info.pSetLayouts = &dest_layout;
+            if (dfn.vkAllocateDescriptorSets(device, &alloc_info,
+                                             &resolve_copy_shared_memory_descriptor_set_) !=
+                VK_SUCCESS) {
+              resolve_copy_shared_memory_descriptor_set_ = VK_NULL_HANDLE;
+            }
+          }
+          if (resolve_copy_shared_memory_descriptor_set_ != VK_NULL_HANDLE) {
+            if (resolve_copy_shared_memory_buffer_ != sm_buf) {
+              VkDescriptorBufferInfo buf_info = {};
+              buf_info.buffer = sm_buf;
+              buf_info.offset = 0;
+              buf_info.range = VK_WHOLE_SIZE;
+              VkWriteDescriptorSet write = {};
+              write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+              write.dstSet = resolve_copy_shared_memory_descriptor_set_;
+              write.dstBinding = 0;
+              write.descriptorCount = 1;
+              write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+              write.pBufferInfo = &buf_info;
+              dfn.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+              resolve_copy_shared_memory_buffer_ = sm_buf;
+            }
+            descriptor_set_dest = resolve_copy_shared_memory_descriptor_set_;
+            descriptor_dest_offset = 0;
+          }
+        }
+        if (descriptor_set_dest == VK_NULL_HANDLE) {
+          descriptor_set_dest = command_processor_.AllocateSingleTransientDescriptor(
+              VulkanCommandProcessor::SingleTransientDescriptorLayout ::kStorageBufferCompute);
+          if (descriptor_set_dest != VK_NULL_HANDLE) {
+            VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
+            write_descriptor_set_dest_buffer_info.buffer =
+                draw_resolution_scaled ? texture_cache.GetScaledResolveBuffer()
+                                       : shared_memory.GetBuffer();
+            write_descriptor_set_dest_buffer_info.offset = copy_dest_base;
+            write_descriptor_set_dest_buffer_info.range = copy_dest_range_length;
+            VkWriteDescriptorSet write_descriptor_set_dest;
+            write_descriptor_set_dest.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write_descriptor_set_dest.pNext = nullptr;
+            write_descriptor_set_dest.dstSet = descriptor_set_dest;
+            write_descriptor_set_dest.dstBinding = 0;
+            write_descriptor_set_dest.dstArrayElement = 0;
+            write_descriptor_set_dest.descriptorCount = 1;
+            write_descriptor_set_dest.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write_descriptor_set_dest.pImageInfo = nullptr;
+            write_descriptor_set_dest.pBufferInfo = &write_descriptor_set_dest_buffer_info;
+            write_descriptor_set_dest.pTexelBufferView = nullptr;
+            dfn.vkUpdateDescriptorSets(device, 1, &write_descriptor_set_dest, 0, nullptr);
+            descriptor_dest_offset = write_descriptor_set_dest_buffer_info.offset;
+          }
+        }
         if (descriptor_set_dest != VK_NULL_HANDLE) {
-          VkDescriptorBufferInfo write_descriptor_set_dest_buffer_info;
-          write_descriptor_set_dest_buffer_info.buffer =
-              draw_resolution_scaled ? texture_cache.GetScaledResolveBuffer()
-                                     : shared_memory.GetBuffer();
-          write_descriptor_set_dest_buffer_info.offset = copy_dest_base;
-          write_descriptor_set_dest_buffer_info.range = copy_dest_range_length;
-          VkWriteDescriptorSet write_descriptor_set_dest;
-          write_descriptor_set_dest.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-          write_descriptor_set_dest.pNext = nullptr;
-          write_descriptor_set_dest.dstSet = descriptor_set_dest;
-          write_descriptor_set_dest.dstBinding = 0;
-          write_descriptor_set_dest.dstArrayElement = 0;
-          write_descriptor_set_dest.descriptorCount = 1;
-          write_descriptor_set_dest.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-          write_descriptor_set_dest.pImageInfo = nullptr;
-          write_descriptor_set_dest.pBufferInfo = &write_descriptor_set_dest_buffer_info;
-          write_descriptor_set_dest.pTexelBufferView = nullptr;
-          dfn.vkUpdateDescriptorSets(device, 1, &write_descriptor_set_dest, 0, nullptr);
-
           if (draw_resolution_scaled) {
             texture_cache.UseScaledResolveBufferForWrite(copy_dest_use_start, copy_dest_use_length);
           } else {
@@ -1179,21 +1372,22 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
                 resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                 sizeof(copy_shader_constants.dest_relative), &copy_shader_constants.dest_relative);
           } else {
-            copy_shader_constants.dest_base -=
-                static_cast<u32>(write_descriptor_set_dest_buffer_info.offset);
+            copy_shader_constants.dest_base -= static_cast<u32>(descriptor_dest_offset);
             command_buffer.CmdVkPushConstants(
                 resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                 sizeof(copy_shader_constants), &copy_shader_constants);
           }
           command_processor_.SubmitBarriers(true);
-          command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
+          if (!MwSkip('r')) command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
 
           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
                                             resolve_info.copy_dest_extent_length);
+          texture_cache.MarkDirectResolveTargetUpToDate(direct_aliased_target);
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
           copied = true;
         }
+      }
       }
     }
   } else {
@@ -1274,11 +1468,31 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
   return copied && cleared;
 }
 
+bool VulkanRenderTargetCache::TryFast4xDepthClearAs1x(
+    bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+    u32 normalized_color_mask, const Shader& vertex_shader, bool pixel_shader_kills_pixels,
+    bool pixel_shader_writes_depth) {
+  Transfer::Rectangle clear_rectangle;
+  RenderTarget* clear_render_target = nullptr;
+  u64 clear_value = 0;
+  if (!PrepareHostRenderTargetsFast4xDepthClearAs1x(
+          is_rasterization_done, normalized_depth_control, normalized_color_mask, vertex_shader,
+          pixel_shader_kills_pixels, pixel_shader_writes_depth, clear_rectangle,
+          clear_render_target, clear_transfers_[0], clear_value)) {
+    return false;
+  }
+  PerformTransfersAndResolveClears(1, &clear_render_target, &clear_transfers_[0], &clear_value,
+                                   &clear_rectangle);
+  return true;
+}
+
 bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
                                      xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-                                     u32 normalized_color_mask, const Shader& vertex_shader) {
+                                     u32 normalized_color_mask, const Shader& vertex_shader,
+                                     bool pixel_shader_kills_pixels) {
   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
-                                 normalized_color_mask, vertex_shader)) {
+                                 normalized_color_mask, vertex_shader,
+                                 pixel_shader_kills_pixels)) {
     return false;
   }
 
@@ -1402,7 +1616,7 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
 void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
     VkRenderingAttachmentInfo* color_attachments, u32* color_attachment_count_out,
     VkRenderingAttachmentInfo* depth_attachment,
-    VkRenderingAttachmentInfo* stencil_attachment) const {
+    VkRenderingAttachmentInfo* stencil_attachment) {
   RenderPassKey key = last_update_render_pass_key_;
   RenderTarget* const* rts = GetLastUpdateAccumulatedRenderTargets();
 
@@ -1410,7 +1624,7 @@ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
   *stencil_attachment = {};
 
   if ((key.depth_and_color_used & 0b1) && rts[0]) {
-    const auto* vulkan_rt = static_cast<const VulkanRenderTarget*>(rts[0]);
+    auto* vulkan_rt = static_cast<VulkanRenderTarget*>(rts[0]);
     depth_attachment->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
     depth_attachment->pNext = nullptr;
     depth_attachment->imageView = vulkan_rt->GetViewDepthStencil();
@@ -1418,9 +1632,15 @@ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
     depth_attachment->resolveMode = VK_RESOLVE_MODE_NONE;
     depth_attachment->resolveImageView = VK_NULL_HANDLE;
     depth_attachment->resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    depth_attachment->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (vulkan_rt->HasPendingClear()) {
+      depth_attachment->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      depth_attachment->clearValue = vulkan_rt->GetPendingClearValue();
+      vulkan_rt->ClearPendingClear();
+    } else {
+      depth_attachment->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      depth_attachment->clearValue = {};
+    }
     depth_attachment->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    depth_attachment->clearValue = {};
     *stencil_attachment = *depth_attachment;
   }
 
@@ -1429,7 +1649,7 @@ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
     VkRenderingAttachmentInfo& color_attachment = color_attachments[i];
     color_attachment = {};
     if ((key.depth_and_color_used & (1 << (1 + i))) && rts[1 + i]) {
-      const auto* vulkan_rt = static_cast<const VulkanRenderTarget*>(rts[1 + i]);
+      auto* vulkan_rt = static_cast<VulkanRenderTarget*>(rts[1 + i]);
       color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
       color_attachment.pNext = nullptr;
       color_attachment.imageView = vulkan_rt->GetViewDepthColor();
@@ -1437,9 +1657,15 @@ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
       color_attachment.resolveMode = VK_RESOLVE_MODE_NONE;
       color_attachment.resolveImageView = VK_NULL_HANDLE;
       color_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-      color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      if (vulkan_rt->HasPendingClear()) {
+        color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color_attachment.clearValue = vulkan_rt->GetPendingClearValue();
+        vulkan_rt->ClearPendingClear();
+      } else {
+        color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        color_attachment.clearValue = {};
+      }
       color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-      color_attachment.clearValue = {};
       color_attachment_count = i + 1;
     }
   }
@@ -1782,7 +2008,7 @@ std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::Create
     if (image_create_info.format != transfer_format || is_srgb_view_needed) {
       image_create_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
-    image_create_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    image_create_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   }
   if (image_create_info.format == VK_FORMAT_UNDEFINED) {
     REXGPU_FAIL(nullptr, "VulkanRenderTargetCache: Unknown {} render target format {}",
@@ -4153,6 +4379,69 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
   return transfer_pipelines_.emplace(key, pipelines).first->second.data();
 }
 
+void VulkanRenderTargetCache::FlushPendingClear(VulkanRenderTarget& vulkan_rt) {
+  if (!vulkan_rt.HasPendingClear()) {
+    return;
+  }
+  const VkClearValue clear_value = vulkan_rt.GetPendingClearValue();
+  vulkan_rt.ClearPendingClear();
+
+  RenderTargetKey rt_key = vulkan_rt.GetKey();
+  VkPipelineStageFlags dst_stage_mask;
+  VkAccessFlags dst_access_mask;
+  VkImageLayout new_layout;
+  vulkan_rt.GetDrawUsage(&dst_stage_mask, &dst_access_mask, &new_layout);
+  command_processor_.PushImageMemoryBarrier(
+      vulkan_rt.GetImage(),
+      gpu::vulkan::objects::BuildSubresourceRange(
+          rt_key.is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                          : VK_IMAGE_ASPECT_COLOR_BIT),
+      vulkan_rt.GetCurrentStageMask(), dst_stage_mask, vulkan_rt.GetCurrentAccessMask(),
+      dst_access_mask, vulkan_rt.GetCurrentLayout(), new_layout);
+  vulkan_rt.SetUsage(dst_stage_mask, dst_access_mask, new_layout);
+
+  RenderPassKey rp_key;
+  rp_key.msaa_samples = rt_key.msaa_samples;
+  if (rt_key.is_depth) {
+    rp_key.depth_and_color_used = 0b1;
+    rp_key.depth_format = rt_key.GetDepthFormat();
+  } else {
+    rp_key.depth_and_color_used = 0b1 << 1;
+    rp_key.color_0_view_format = rt_key.GetColorFormat();
+  }
+  VkRenderPass render_pass = GetHostRenderTargetsRenderPass(rp_key);
+  if (render_pass == VK_NULL_HANDLE) {
+    return;
+  }
+  const RenderTarget* fb_rts[1 + xenos::kMaxColorRenderTargets] = {};
+  fb_rts[rt_key.is_depth ? 0 : 1] = &vulkan_rt;
+  const Framebuffer* framebuffer =
+      GetHostRenderTargetsFramebuffer(rp_key, rt_key.pitch_tiles_at_32bpp, fb_rts);
+  if (!framebuffer) {
+    return;
+  }
+  VkImageView dest_view =
+      rt_key.is_depth ? vulkan_rt.GetViewDepthStencil() : vulkan_rt.GetViewDepthColor();
+  command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+      render_pass, framebuffer, dest_view, rt_key.is_depth);
+  command_processor_.RecordTransferPassStat(true);
+
+  VkClearAttachment clear_attachment = {};
+  clear_attachment.aspectMask = rt_key.is_depth
+                                    ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                    : VK_IMAGE_ASPECT_COLOR_BIT;
+  clear_attachment.colorAttachment = 0;
+  clear_attachment.clearValue = clear_value;
+  VkClearRect clear_rect = {};
+  clear_rect.rect.offset = {0, 0};
+  clear_rect.rect.extent = framebuffer->host_extent;
+  clear_rect.baseArrayLayer = 0;
+  clear_rect.layerCount = 1;
+  command_processor_.GetDeferredCommandBuffer().CmdVkClearAttachments(1, &clear_attachment, 1,
+                                                                      &clear_rect);
+  command_processor_.EndRenderPass();
+}
+
 void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     u32 render_target_count, RenderTarget* const* render_targets,
     const std::vector<Transfer>* render_target_transfers,
@@ -4161,8 +4450,25 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
 
   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const bool use_dynamic_rendering = command_processor_.GetVulkanSettings().dynamic_rendering.Get() &&
+                                     vulkan_device->GetProperties().dynamicRendering;
   u64 current_submission = command_processor_.GetCurrentSubmission();
   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+
+  // Flush any deferred LOAD_OP_CLEAR on RTs that are read as transfer sources or written by
+  // transfers before pushing image barriers.
+  for (u32 i = 0; i < render_target_count; ++i) {
+    if (!render_targets[i] || render_target_transfers[i].empty()) {
+      continue;
+    }
+    FlushPendingClear(*static_cast<VulkanRenderTarget*>(render_targets[i]));
+    for (const Transfer& transfer : render_target_transfers[i]) {
+      FlushPendingClear(*static_cast<VulkanRenderTarget*>(transfer.source));
+      if (transfer.host_depth_source) {
+        FlushPendingClear(*static_cast<VulkanRenderTarget*>(transfer.host_depth_source));
+      }
+    }
+  }
 
   bool resolve_clear_needed = render_target_resolve_clear_values && resolve_clear_rectangle;
   VkClearRect resolve_clear_rect;
@@ -4245,7 +4551,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
             static_cast<u32>(offsetof(HostDepthStoreConstants, rectangle)),
             sizeof(host_depth_store_rectangle_constant), &host_depth_store_rectangle_constant);
         command_processor_.SubmitBarriers(true);
-        command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
+        if (!MwSkip('h')) command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
         MarkEDRAMBufferModified();
       }
     }
@@ -4527,6 +4833,16 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
 
       command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
           transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
+      command_processor_.RecordTransferPassStat(false);
+      if (command_processor_.IsXrayRecording() && !current_transfers.empty()) {
+        const RenderTargetKey src_key = current_transfers.front().source->GetKey();
+        command_processor_.RecordXrayTransfer(
+            resolve_clear_rectangle != nullptr, src_key.is_depth != 0, src_key.resource_format,
+            src_key.pitch_tiles_at_32bpp, src_key.base_tiles,
+            static_cast<u32>(src_key.msaa_samples), dest_rt_key.is_depth != 0,
+            dest_rt_key.resource_format, dest_rt_key.pitch_tiles_at_32bpp, dest_rt_key.base_tiles,
+            static_cast<u32>(dest_rt_key.msaa_samples));
+      }
 
       if (stencil_clear_rectangle_count) {
         VkClearAttachment* stencil_clear_attachment;
@@ -4811,15 +5127,13 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
               command_buffer.CmdVkSetStencilWriteMask(VK_STENCIL_FACE_FRONT_AND_BACK,
                                                       transfer_stencil_bit);
             }
-            command_buffer.CmdVkDraw(transfer_vertex_count, 1, 0, 0);
+            if (!MwSkip('x')) command_buffer.CmdVkDraw(transfer_vertex_count, 1, 0, 0);
           }
         }
       }
     }
 
     if (resolve_clear_needed) {
-      command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
-          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
       VkClearAttachment resolve_clear_attachment;
       resolve_clear_attachment.colorAttachment = 0;
       resolve_clear_attachment.clearValue = {};
@@ -4937,6 +5251,27 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           } break;
         }
       }
+      if (current_transfers.empty() && use_dynamic_rendering &&
+          (dest_rt_key.is_depth || dest_vulkan_rt.GetViewColorTransferSeparate() == VK_NULL_HANDLE) &&
+          DoesRectCoverAllOwnedTiles(dest_rt_key, *resolve_clear_rectangle,
+                                     dest_rt_key.is_depth != 0)) {
+        command_processor_.EndRenderPass();
+        dest_vulkan_rt.SetPendingClear(resolve_clear_attachment.clearValue);
+        continue;
+      }
+      if (current_transfers.empty() && dest_vulkan_rt.HasPendingClear()) {
+        // Pending LOAD_OP_CLEAR clears the entire host RT image. If this resolve clear writes the
+        // exact same value (e.g., D3D9's trailing partial-tile strip clear right after a 4x fast
+        // depth clear), it is already covered by the pending clear.
+        if (std::memcmp(&dest_vulkan_rt.GetPendingClearValue(),
+                        &resolve_clear_attachment.clearValue, sizeof(VkClearValue)) == 0) {
+          continue;
+        }
+        FlushPendingClear(dest_vulkan_rt);
+      }
+      command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
+      command_processor_.RecordTransferPassStat(true);
       command_buffer.CmdVkClearAttachments(1, &resolve_clear_attachment, 1, &resolve_clear_rect);
     }
   }
@@ -5520,7 +5855,9 @@ bool VulkanRenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
   }
 
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
-    static_cast<VulkanRenderTarget*>(rectangle.render_target)->SetTemporarySortIndex(UINT32_MAX);
+    auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
+    FlushPendingClear(vulkan_rt);
+    vulkan_rt.SetTemporarySortIndex(UINT32_MAX);
   }
   UseEDRAMBuffer(EDRAMBufferUsage::kComputeWrite);
   dump_invocations_.clear();
@@ -5621,7 +5958,7 @@ bool VulkanRenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
                                           sizeof(last_offsets), &last_offsets);
       }
       command_processor_.SubmitBarriers(true);
-      command_buffer.CmdVkDispatch(
+      if (!MwSkip('d')) command_buffer.CmdVkDispatch(
           (GetDrawResolutionScaleX() *
                (xenos::kEDRAMTileWidthSamples >> static_cast<u32>(rt_key.Is64bpp())) *
                dispatch.width_tiles +

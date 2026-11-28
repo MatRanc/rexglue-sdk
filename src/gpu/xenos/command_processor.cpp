@@ -358,6 +358,7 @@ void CommandProcessor::WriteRegister(u32 index, u32 value) {
       index <= std::to_underlying(xenos::Register::SCRATCH_REG7)) {
     u32 scratch_reg = index - std::to_underlying(xenos::Register::SCRATCH_REG0);
     if ((1 << scratch_reg) & regs.values[std::to_underlying(xenos::Register::SCRATCH_UMSK)]) {
+      FlushPendingMemexportReadbacks();
       u32 scratch_addr = regs.values[std::to_underlying(xenos::Register::SCRATCH_ADDR)];
       u32 mem_addr = scratch_addr + (scratch_reg * 4);
       StoreReleaseHost(physical_memory_, mem_addr, value);
@@ -882,6 +883,7 @@ bool CommandProcessor::ExecutePacketType3_NOP(memory::RingBuffer* reader,
 bool CommandProcessor::ExecutePacketType3_INTERRUPT(memory::RingBuffer* reader,
                                                     [[maybe_unused]] u32 packet,
                                                     [[maybe_unused]] u32 count) {
+  FlushPendingMemexportReadbacks();
   REX_PROFILE_SCOPE("gpu");
 
   u32 cpu_mask = reader->ReadAndSwap<u32>();
@@ -946,6 +948,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
                                                        [[maybe_unused]] u32 packet,
                                                        [[maybe_unused]] u32 count) {
   REX_PROFILE_SCOPE("gpu");
+  FlushPendingMemexportReadbacks();
 
   u32 wait_info = reader->ReadAndSwap<u32>();
   u32 poll_reg_addr = reader->ReadAndSwap<u32>();
@@ -1017,17 +1020,17 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
     if (!matched) {
       if (!stall_logged && std::chrono::steady_clock::now() - wait_began > std::chrono::seconds(3)) {
         stall_logged = true;
+        const u32 scratch2 = ReadRegisterValue(0x57A);
+        const u32 scratch3 = ReadRegisterValue(0x57B);
         REXGPU_WARN(
-            "WAIT_REG_MEM stalled >3s: {} 0x{:08X} func {} ref 0x{:08X} mask 0x{:08X} value 0x{:08X}",
-            is_memory ? "mem" : "reg", poll_reg_addr, wait_function, ref, mask, value);
+            "WAIT_REG_MEM stalled >3s: {} 0x{:08X} func {} ref 0x{:08X} mask 0x{:08X} value "
+            "0x{:08X} scratch2 0x{:08X} scratch3 0x{:08X}",
+            is_memory ? "mem" : "reg", poll_reg_addr, wait_function, ref, mask, value, scratch2,
+            scratch3);
       }
       if (wait >= 0x100) {
         PrepareForWait();
-        if (!graphics_system_->IsVSyncEnabled()) {
-          back_off();
-        } else {
-          rex::platform::SleepFor(std::chrono::milliseconds(wait / 0x100));
-        }
+        back_off();
         rex::platform::SyncMemory();
         ReturnFromWait();
 
@@ -1070,6 +1073,7 @@ bool CommandProcessor::ExecutePacketType3_REG_RMW(memory::RingBuffer* reader,
 bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
                                                      [[maybe_unused]] u32 packet,
                                                      [[maybe_unused]] u32 count) {
+  FlushPendingMemexportReadbacks();
   u32 reg_addr = reader->ReadAndSwap<u32>();
   u32 mem_addr = reader->ReadAndSwap<u32>();
 
@@ -1085,6 +1089,7 @@ bool CommandProcessor::ExecutePacketType3_REG_TO_MEM(memory::RingBuffer* reader,
 
 bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
                                                     [[maybe_unused]] u32 packet, u32 count) {
+  FlushPendingMemexportReadbacks();
   u32 write_addr = reader->ReadAndSwap<u32>();
   for (u32 i = 0; i < count - 1; i++) {
     u32 write_data = reader->ReadAndSwap<u32>();
@@ -1102,6 +1107,7 @@ bool CommandProcessor::ExecutePacketType3_MEM_WRITE(memory::RingBuffer* reader,
 bool CommandProcessor::ExecutePacketType3_COND_WRITE(memory::RingBuffer* reader,
                                                      [[maybe_unused]] u32 packet,
                                                      [[maybe_unused]] u32 count) {
+  FlushPendingMemexportReadbacks();
   u32 wait_info = reader->ReadAndSwap<u32>();
   u32 poll_reg_addr = reader->ReadAndSwap<u32>();
   u32 ref = reader->ReadAndSwap<u32>();
@@ -1176,6 +1182,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* reader,
                                                           [[maybe_unused]] u32 packet,
                                                           [[maybe_unused]] u32 count) {
+  FlushPendingMemexportReadbacks();
   u32 initiator = reader->ReadAndSwap<u32>();
   u32 address = reader->ReadAndSwap<u32>();
   u32 value = reader->ReadAndSwap<u32>();
@@ -1197,6 +1204,7 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_SHD(memory::RingBuffer* re
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* reader,
                                                           [[maybe_unused]] u32 packet,
                                                           [[maybe_unused]] u32 count) {
+  FlushPendingMemexportReadbacks();
   u32 initiator = reader->ReadAndSwap<u32>();
   u32 address = reader->ReadAndSwap<u32>();
   WriteRegister(std::to_underlying(xenos::Register::VGT_EVENT_INITIATOR), initiator & 0x3F);

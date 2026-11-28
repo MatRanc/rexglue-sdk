@@ -205,9 +205,18 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
     bool IsMipsOutdated([[maybe_unused]] const ScopeGuard& watch_lock) const {
       return mips_outdated_;
     }
-    void UpdateAndWatch(const ScopeGuard& watch_lock);
+    static constexpr u32 kMaxSubresourceLoopLevels = xenos::kTextureMaxMips + 1;
+    static constexpr u64 kSubresourceWatchBit = UINT64_C(1) << 63;
+    bool UsesSubresourceWatches() const { return use_subresource_watches_; }
+    const std::array<u64, kMaxSubresourceLoopLevels>& GetActiveLoadDirtyLayersMask() const {
+      return active_load_dirty_layers_mask_;
+    }
+    void GetSubresourceLoopBounds(u32& max_loop_level_out, u32& array_size_out) const;
+    void GetSubresourceByteRange(u32 loop_level, u32 layer, u32& start_out, u32& length_out) const;
+    void SnapshotDirtyLayersForLoad([[maybe_unused]] const ScopeGuard& watch_lock);
+    bool UpdateAndWatch(const ScopeGuard& watch_lock, bool loaded_base, bool loaded_mips);
 
-    void WatchCallback(bool is_mip);
+    void WatchCallback(u64 argument, bool invalidated_by_gpu);
 
     /** Updates the last usage and moves the texture to the end of the LRU usage queue. */
     void MarkAsUsed();
@@ -242,9 +251,14 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
     // Accessed within the global critical region to synchronize with shared memory.
     bool base_outdated_ = false;
     bool mips_outdated_ = false;
+    bool use_subresource_watches_ = false;
+    bool promote_to_subresource_watches_ = false;
     std::atomic<u32> outdated_mask_{0};
     SharedMemory::WatchHandle base_watch_handle_ = nullptr;
     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
+    std::array<u64, kMaxSubresourceLoopLevels> dirty_layers_mask_{};
+    std::array<u64, kMaxSubresourceLoopLevels> active_load_dirty_layers_mask_{};
+    std::vector<SharedMemory::WatchHandle> subresource_watch_handles_;
   };
 
   /**
@@ -451,6 +465,15 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
   /** Called when a texture binding changes, for the implementation to update dependent state. */
   virtual void UpdateHostTextureBindings(u32 /*fetch_constant_mask*/) {}
 
+  Texture* FindUniqueTextureAtBasePage(u32 base_page) const;
+  /** Textures whose guest memory (base or mips) overlaps [start, start + length). */
+  const std::vector<Texture*>& TexturesOverlapping(u32 start, u32 length) const;
+  const std::vector<Texture*>* TexturesAtBasePage(u32 base_page) const {  // TEMP diag
+    auto it = textures_by_base_page_.find(base_page);
+    return it == textures_by_base_page_.end() ? nullptr : &it->second;
+  }
+  void MarkTextureBaseDirectlyResolved(Texture& texture);
+
  private:
   struct PendingTextureLoad {
     Texture* texture = nullptr;
@@ -514,6 +537,8 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
   u64 current_submission_time_ = 0;
 
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
+  std::unordered_map<u32, std::vector<Texture*>> textures_by_base_page_;
+  mutable std::unordered_map<u64, std::vector<Texture*>> overlap_cache_;
 
   u64 textures_total_host_memory_usage_ = 0;
 
@@ -525,6 +550,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount> texture_bindings_;
   u32 texture_bindings_in_sync_ = 0;
+  u32 texture_bindings_need_outdated_check_ = 0;
 };
 
 }  // namespace rex::gpu

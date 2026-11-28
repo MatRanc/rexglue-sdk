@@ -134,6 +134,12 @@ class REX_GPU_XENOS_API PrimitiveProcessor : public rex::NonCopyable,
   bool Process(ProcessingResult& result_out);
 
   /**
+   * The shared memory range (start, length in bytes) the last Process call requested for guest
+   * indices, or zero length.
+   */
+  std::pair<u32, u32> GetLastGuestIndexRange() const { return last_guest_index_range_; }
+
+  /**
    * Invalidates the cache within the range.
    *
    * @param exact_range True to invalidate only the range, false to invalidate whole buckets.
@@ -546,6 +552,7 @@ class REX_GPU_XENOS_API PrimitiveProcessor : public rex::NonCopyable,
   };
 
   std::deque<CacheEntry> cache_entry_pool_;
+  std::pair<u32, u32> last_guest_index_range_{};
 
   ScopeGuard write_listener_;
   bool write_listener_registered_ = false;

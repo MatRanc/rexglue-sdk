@@ -78,6 +78,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    */
   ScopeGuard AcquireLock() const { return write_watch_.LockWriteWatches(); }
   void UnwatchMemoryRange(WatchHandle handle);
+  void UnwatchMemoryRangeLocked(const ScopeGuard& lock, WatchHandle handle);
 
   /**
    * Uploads new data for ranges that changed and makes the host GPU memory backing them resident.
@@ -90,6 +91,8 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   /** True if every page of the range is already valid on the GPU. Reads the valid bits without
    * the write watch lock (see the definition). */
   bool ArePagesValidUnlocked(u32 start, u32 length) const;
+  /** True if every page in the range is valid; caller must hold the write watch lock. */
+  bool IsRangeValid(u32 start, u32 length) const;
 
   /**
    * Marks the range as modified by the CPU and invalidates GPU written pages inside it. Unless
@@ -213,11 +216,14 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
         /** Links to nodes of other watched ranges in the bucket. */
         WatchNode* bucket_node_previous;
         WatchNode* bucket_node_next;
+        /** Copy of range page bounds so bucket walks stay in one cache line. */
+        u32 page_first;
+        u32 page_last;
       };
       WatchNode* next_free;
     };
   };
-  static constexpr u32 kWatchBucketSizeLog2 = 22;
+  static constexpr u32 kWatchBucketSizeLog2 = 20;
   static constexpr u32 kWatchBucketCount = 1 << (kBufferSizeLog2 - kWatchBucketSizeLog2);
   WatchNode* watch_buckets_[kWatchBucketCount] = {};
   /** Pool sizes for WatchRanges and WatchNodes. */

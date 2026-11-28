@@ -561,6 +561,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   if (with_gpu_emulation) {
     REX_VK_FEATURE(robustBufferAccess)
+    if (getenv("MW_NOROBUST")) {  // TEMP experiment
+      enabled_features.robustBufferAccess = VK_FALSE;
+      device->properties_.robustBufferAccess = VK_FALSE;
+    }
     REX_VK_FEATURE(fullDrawIndexUint32)
     REX_VK_FEATURE(independentBlend)
     REX_VK_FEATURE(geometryShader)

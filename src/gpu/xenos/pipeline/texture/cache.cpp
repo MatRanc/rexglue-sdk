@@ -116,7 +116,16 @@ void TextureCache::CompletedSubmissionUpdated(u64 completed_submission_index) {
     REX_ASSERT(found_texture_it != textures_.end());
     if (found_texture_it != textures_.end()) {
       REX_ASSERT(found_texture_it->second.get() == texture);
+      auto bp_it = textures_by_base_page_.find(texture->GetKey().base_page);
+      if (bp_it != textures_by_base_page_.end()) {
+        auto& vec = bp_it->second;
+        std::erase(vec, texture);
+        if (vec.empty()) {
+          textures_by_base_page_.erase(bp_it);
+        }
+      }
       textures_.erase(found_texture_it);
+    overlap_cache_.clear();
     }
   }
   if (destroyed_any) {
@@ -198,6 +207,9 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
     if (outdated_mask & Texture::kOutdatedBitMips) {
       mips_outdated = texture.IsMipsOutdated(watch_lock);
     }
+    if (base_outdated || mips_outdated) {
+      texture.SnapshotDirtyLayersForLoad(watch_lock);
+    }
   }
   if (!base_outdated && !mips_outdated) {
     return false;
@@ -209,19 +221,56 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
   pending_range_count_out = 0;
 
   TextureKey texture_key = texture.GetKey();
-  if (base_outdated) {
-    PendingSharedMemoryRange pending_range;
-    pending_range.start = texture_key.base_page << 12;
-    pending_range.length =
-        static_cast<u32>(rex::RoundUpPow2(texture.GetGuestBaseSize(), UINT32_C(16)));
-    pending_ranges_out[pending_range_count_out++] = pending_range;
-  }
-  if (mips_outdated) {
-    PendingSharedMemoryRange pending_range;
-    pending_range.start = texture_key.mip_page << 12;
-    pending_range.length =
-        static_cast<u32>(rex::RoundUpPow2(texture.GetGuestMipsSize(), UINT32_C(16)));
-    pending_ranges_out[pending_range_count_out++] = pending_range;
+  if (texture.UsesSubresourceWatches()) {
+    u32 max_loop_level = 0, array_size = 0;
+    texture.GetSubresourceLoopBounds(max_loop_level, array_size);
+    const auto& dirty_mask = texture.GetActiveLoadDirtyLayersMask();
+    auto append_dirty_span = [&](u32 loop_first, u32 loop_last) {
+      u32 span_start = UINT32_MAX;
+      u32 span_end = 0;
+      for (u32 ll = loop_first; ll <= loop_last; ++ll) {
+        u64 layers = dirty_mask[ll];
+        u32 layer = 0;
+        while (rex::bit_scan_forward(layers, &layer)) {
+          layers &= ~(UINT64_C(1) << layer);
+          u32 s = 0, len = 0;
+          texture.GetSubresourceByteRange(ll, layer, s, len);
+          if (!len) {
+            continue;
+          }
+          u32 len_aligned = static_cast<u32>(rex::RoundUpPow2(len, UINT32_C(16)));
+          span_start = std::min(span_start, s);
+          span_end = std::max(span_end, s + len_aligned);
+        }
+      }
+      if (span_start < span_end) {
+        PendingSharedMemoryRange pending_range;
+        pending_range.start = span_start;
+        pending_range.length = span_end - span_start;
+        pending_ranges_out[pending_range_count_out++] = pending_range;
+      }
+    };
+    if (base_outdated) {
+      append_dirty_span(0, 0);
+    }
+    if (mips_outdated && max_loop_level >= 1) {
+      append_dirty_span(1, max_loop_level);
+    }
+  } else {
+    if (base_outdated) {
+      PendingSharedMemoryRange pending_range;
+      pending_range.start = texture_key.base_page << 12;
+      pending_range.length =
+          static_cast<u32>(rex::RoundUpPow2(texture.GetGuestBaseSize(), UINT32_C(16)));
+      pending_ranges_out[pending_range_count_out++] = pending_range;
+    }
+    if (mips_outdated) {
+      PendingSharedMemoryRange pending_range;
+      pending_range.start = texture_key.mip_page << 12;
+      pending_range.length =
+          static_cast<u32>(rex::RoundUpPow2(texture.GetGuestMipsSize(), UINT32_C(16)));
+      pending_ranges_out[pending_range_count_out++] = pending_range;
+    }
   }
 
   return true;
@@ -252,7 +301,11 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   }
 
   // Scaled resolves are watched too, to detect CPU reuse of the memory.
-  texture.UpdateAndWatch(GetSharedMemory().AcquireLock());
+  if (!texture.UpdateAndWatch(GetSharedMemory().AcquireLock(), pending_load.load_base,
+                              pending_load.load_mips)) {
+    texture_became_outdated_.store(true, std::memory_order_release);
+    return false;
+  }
   texture.LogAction("Loaded");
 
   return true;
@@ -262,7 +315,39 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
   const auto& regs = GetRegisterFile();
 
   if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
-    ResetTextureBindings();
+    if (IsDrawResolutionScaled()) {
+      ResetTextureBindings();
+    } else {
+      // At 1x resolution, memory invalidation never changes TextureKey or VkImageView;
+      // only textures whose own outdated_mask_ is non-zero need reloading.
+      texture_bindings_need_outdated_check_ |= texture_bindings_in_sync_;
+    }
+  }
+
+  u32 textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
+  u32 outdated_check = used_texture_mask & texture_bindings_need_outdated_check_;
+  if (!textures_remaining && !outdated_check) {
+    return;
+  }
+  texture_bindings_need_outdated_check_ &= ~used_texture_mask;
+
+  // Fast path: no fetch constants changed; check whether any watched binding is actually outdated.
+  if (!textures_remaining) {
+    u32 check_mask = outdated_check;
+    u32 any_outdated = 0;
+    u32 idx = 0;
+    while (rex::bit_scan_forward(check_mask, &idx)) {
+      check_mask &= ~(UINT32_C(1) << idx);
+      const TextureBinding& binding = texture_bindings_[idx];
+      if ((binding.texture && binding.texture->GetOutdatedMask() != 0) ||
+          (binding.texture_signed && binding.texture_signed->GetOutdatedMask() != 0)) {
+        any_outdated |= UINT32_C(1) << idx;
+      }
+    }
+    if (!any_outdated) {
+      return;
+    }
+    outdated_check = any_outdated;
   }
 
   u32 bindings_changed = 0;
@@ -288,7 +373,18 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
       pending_shared_memory_ranges.push_back(pending_ranges[i]);
     }
   };
-  u32 textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
+  u32 outdated_remaining = outdated_check & ~textures_remaining;
+  u32 outdated_index = 0;
+  while (rex::bit_scan_forward(outdated_remaining, &outdated_index)) {
+    outdated_remaining &= ~(UINT32_C(1) << outdated_index);
+    const TextureBinding& binding = texture_bindings_[outdated_index];
+    if (binding.texture && binding.texture->GetOutdatedMask() != 0) {
+      queue_pending_texture_load(binding.texture);
+    }
+    if (binding.texture_signed && binding.texture_signed->GetOutdatedMask() != 0) {
+      queue_pending_texture_load(binding.texture_signed);
+    }
+  }
   u32 index = 0;
   while (rex::bit_scan_forward(textures_remaining, &index)) {
     u32 index_bit = UINT32_C(1) << index;
@@ -347,10 +443,11 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
       }
       binding.texture_signed = nullptr;
     }
-    if (load_unsigned_data) {
+    if (load_unsigned_data || (binding.texture && binding.texture->GetOutdatedMask() != 0)) {
       queue_pending_texture_load(binding.texture);
     }
-    if (load_signed_data) {
+    if (load_signed_data ||
+        (binding.texture_signed && binding.texture_signed->GetOutdatedMask() != 0)) {
       queue_pending_texture_load(binding.texture_signed);
     }
   }
@@ -451,6 +548,16 @@ TextureCache::Texture::Texture(TextureCache& texture_cache, const TextureKey& ke
 }
 
 TextureCache::Texture::~Texture() {
+  if (!subresource_watch_handles_.empty()) {
+    SharedMemory& shared_memory = GetTextureCache().GetSharedMemory();
+    auto watch_lock = shared_memory.AcquireLock();
+    for (SharedMemory::WatchHandle& handle : subresource_watch_handles_) {
+      if (handle) {
+        shared_memory.UnwatchMemoryRangeLocked(watch_lock, handle);
+        handle = nullptr;
+      }
+    }
+  }
   if (mips_watch_handle_) {
     GetTextureCache().GetSharedMemory().UnwatchMemoryRange(mips_watch_handle_);
   }
@@ -474,9 +581,181 @@ TextureCache::Texture::~Texture() {
   texture_cache_.UpdateTexturesTotalHostMemoryUsage(0, host_memory_usage_);
 }
 
-void TextureCache::Texture::UpdateAndWatch(const ScopeGuard& watch_lock) {
+void TextureCache::Texture::GetSubresourceLoopBounds(u32& max_loop_level_out,
+                                                     u32& array_size_out) const {
+  bool is_3d = key_.dimension == xenos::DataDimension::k3D;
+  array_size_out = is_3d ? 1 : key_.GetDepthOrArraySize();
+  if (guest_layout_.mips_total_extent_bytes == 0) {
+    max_loop_level_out = 0;
+  } else if (guest_layout_.packed_level == 0) {
+    max_loop_level_out = 1;
+  } else {
+    max_loop_level_out = std::min(key_.mip_max_level, guest_layout_.packed_level);
+  }
+}
+
+void TextureCache::Texture::GetSubresourceByteRange(u32 loop_level, u32 layer, u32& start_out,
+                                                    u32& length_out) const {
+  if (loop_level == 0) {
+    if (guest_layout_.base.level_data_extent_bytes == 0) {
+      start_out = 0;
+      length_out = 0;
+      return;
+    }
+    start_out = (key_.base_page << 12) + layer * guest_layout_.base.array_layer_stride_bytes;
+    length_out = guest_layout_.base.array_layer_data_extent_bytes;
+  } else {
+    if (guest_layout_.mips_total_extent_bytes == 0) {
+      start_out = 0;
+      length_out = 0;
+      return;
+    }
+    u32 level = (guest_layout_.packed_level == 0) ? 0 : loop_level;
+    const xenos::GuestTextureLayout::Level& level_layout = guest_layout_.mips[level];
+    start_out = (key_.mip_page << 12) + guest_layout_.mip_offsets_bytes[level] +
+                layer * level_layout.array_layer_stride_bytes;
+    length_out = level_layout.array_layer_data_extent_bytes;
+  }
+}
+
+void TextureCache::Texture::SnapshotDirtyLayersForLoad(
+    [[maybe_unused]] const ScopeGuard& watch_lock) {
+  if (use_subresource_watches_) {
+    active_load_dirty_layers_mask_ = dirty_layers_mask_;
+  } else {
+    active_load_dirty_layers_mask_.fill(UINT64_MAX);
+  }
+}
+
+bool TextureCache::Texture::UpdateAndWatch(const ScopeGuard& watch_lock, bool loaded_base,
+                                           bool loaded_mips) {
   SharedMemory& shared_memory = GetTextureCache().GetSharedMemory();
-  if (base_outdated_) {
+  if (use_subresource_watches_) {
+    u32 max_loop_level = 0, array_size = 0;
+    GetSubresourceLoopBounds(max_loop_level, array_size);
+    for (u32 ll = 0; ll <= max_loop_level; ++ll) {
+      if ((ll == 0 && !loaded_base) || (ll > 0 && !loaded_mips)) {
+        continue;
+      }
+      u64 layers = active_load_dirty_layers_mask_[ll];
+      u32 layer = 0;
+      while (rex::bit_scan_forward(layers, &layer)) {
+        layers &= ~(UINT64_C(1) << layer);
+        u32 start = 0, length = 0;
+        GetSubresourceByteRange(ll, layer, start, length);
+        if (!length) {
+          continue;
+        }
+        if (!shared_memory.IsRangeValid(start, rex::RoundUpPow2(length, u32{16}))) {
+          return false;
+        }
+      }
+    }
+    for (u32 ll = 0; ll <= max_loop_level; ++ll) {
+      if ((ll == 0 && !loaded_base) || (ll > 0 && !loaded_mips)) {
+        continue;
+      }
+      u64 layers = active_load_dirty_layers_mask_[ll];
+      u32 layer = 0;
+      while (rex::bit_scan_forward(layers, &layer)) {
+        layers &= ~(UINT64_C(1) << layer);
+        u32 start = 0, length = 0;
+        GetSubresourceByteRange(ll, layer, start, length);
+        if (!length) {
+          dirty_layers_mask_[ll] &= ~(UINT64_C(1) << layer);
+          continue;
+        }
+        u32 idx = ll * array_size + layer;
+        if (subresource_watch_handles_[idx] == nullptr) {
+          u64 arg = kSubresourceWatchBit | (static_cast<u64>(ll) << 32) | static_cast<u64>(layer);
+          subresource_watch_handles_[idx] = shared_memory.WatchMemoryRange(
+              watch_lock, start, length, TextureCache::WatchCallback, this, nullptr, arg);
+        }
+        dirty_layers_mask_[ll] &= ~(UINT64_C(1) << layer);
+      }
+    }
+    base_outdated_ = (dirty_layers_mask_[0] != 0);
+    bool any_mips_dirty = false;
+    for (u32 ll = 1; ll <= max_loop_level; ++ll) {
+      if (dirty_layers_mask_[ll] != 0) {
+        any_mips_dirty = true;
+        break;
+      }
+    }
+    mips_outdated_ = any_mips_dirty;
+    u32 new_mask = (base_outdated_ ? kOutdatedBitBase : 0) | (mips_outdated_ ? kOutdatedBitMips : 0);
+    outdated_mask_.store(new_mask, std::memory_order_release);
+    return true;
+  }
+
+  if (base_outdated_ && loaded_base &&
+      !shared_memory.IsRangeValid(GetKey().base_page << 12,
+                                  rex::RoundUpPow2(GetGuestBaseSize(), u32{16}))) {
+    return false;
+  }
+  if (mips_outdated_ && loaded_mips &&
+      !shared_memory.IsRangeValid(GetKey().mip_page << 12,
+                                  rex::RoundUpPow2(GetGuestMipsSize(), u32{16}))) {
+    return false;
+  }
+
+  if (promote_to_subresource_watches_) {
+    promote_to_subresource_watches_ = false;
+    u32 max_loop_level = 0, array_size = 0;
+    GetSubresourceLoopBounds(max_loop_level, array_size);
+    if (array_size > 0 && array_size <= 64 && (array_size > 1 || max_loop_level > 0) &&
+        !key_.scaled_resolve) {
+      if (base_watch_handle_) {
+        shared_memory.UnwatchMemoryRangeLocked(watch_lock, base_watch_handle_);
+        base_watch_handle_ = nullptr;
+      }
+      if (mips_watch_handle_) {
+        shared_memory.UnwatchMemoryRangeLocked(watch_lock, mips_watch_handle_);
+        mips_watch_handle_ = nullptr;
+      }
+      const bool base_clean = !base_outdated_ || loaded_base;
+      const bool mips_clean = !mips_outdated_ || loaded_mips;
+      const u64 all_layers_mask =
+          array_size == 64 ? UINT64_MAX : ((UINT64_C(1) << array_size) - 1);
+      use_subresource_watches_ = true;
+      dirty_layers_mask_.fill(0);
+      subresource_watch_handles_.assign((max_loop_level + 1) * array_size, nullptr);
+      for (u32 ll = 0; ll <= max_loop_level; ++ll) {
+        bool is_clean = (ll == 0) ? base_clean : mips_clean;
+        for (u32 layer = 0; layer < array_size; ++layer) {
+          u32 start = 0, length = 0;
+          GetSubresourceByteRange(ll, layer, start, length);
+          if (!length) {
+            continue;
+          }
+          if (is_clean) {
+            u64 arg =
+                kSubresourceWatchBit | (static_cast<u64>(ll) << 32) | static_cast<u64>(layer);
+            subresource_watch_handles_[ll * array_size + layer] = shared_memory.WatchMemoryRange(
+                watch_lock, start, length, TextureCache::WatchCallback, this, nullptr, arg);
+          } else {
+            dirty_layers_mask_[ll] |= (UINT64_C(1) << layer);
+          }
+        }
+      }
+      (void)all_layers_mask;
+      base_outdated_ = (dirty_layers_mask_[0] != 0);
+      bool any_mips_dirty = false;
+      for (u32 ll = 1; ll <= max_loop_level; ++ll) {
+        if (dirty_layers_mask_[ll] != 0) {
+          any_mips_dirty = true;
+          break;
+        }
+      }
+      mips_outdated_ = any_mips_dirty;
+      u32 new_mask =
+          (base_outdated_ ? kOutdatedBitBase : 0) | (mips_outdated_ ? kOutdatedBitMips : 0);
+      outdated_mask_.store(new_mask, std::memory_order_release);
+      return true;
+    }
+  }
+
+  if (base_outdated_ && loaded_base) {
     REX_ASSERT(GetGuestBaseSize() != 0);
     base_outdated_ = false;
     base_watch_handle_ =
@@ -484,7 +763,7 @@ void TextureCache::Texture::UpdateAndWatch(const ScopeGuard& watch_lock) {
                                        TextureCache::WatchCallback, this, nullptr, 0);
     outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
   }
-  if (mips_outdated_) {
+  if (mips_outdated_ && loaded_mips) {
     REX_ASSERT(GetGuestMipsSize() != 0);
     mips_outdated_ = false;
     mips_watch_handle_ =
@@ -492,6 +771,7 @@ void TextureCache::Texture::UpdateAndWatch(const ScopeGuard& watch_lock) {
                                        TextureCache::WatchCallback, this, nullptr, 1);
     outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
   }
+  return true;
 }
 
 void TextureCache::Texture::MarkAsUsed() {
@@ -519,7 +799,26 @@ void TextureCache::Texture::MarkAsUsed() {
   texture_cache_.texture_used_last_ = this;
 }
 
-void TextureCache::Texture::WatchCallback(bool is_mip) {
+void TextureCache::Texture::WatchCallback(u64 argument, bool invalidated_by_gpu) {
+  if (argument & kSubresourceWatchBit) {
+    u32 ll = static_cast<u32>((argument >> 32) & 0x7FFFFFFFu);
+    u32 layer = static_cast<u32>(argument & 0xFFFFFFFFu);
+    u32 max_loop_level = 0, array_size = 0;
+    GetSubresourceLoopBounds(max_loop_level, array_size);
+    if (ll <= max_loop_level && layer < array_size) {
+      subresource_watch_handles_[ll * array_size + layer] = nullptr;
+      dirty_layers_mask_[ll] |= (UINT64_C(1) << layer);
+      if (ll == 0) {
+        base_outdated_ = true;
+        outdated_mask_.fetch_or(kOutdatedBitBase, std::memory_order_release);
+      } else {
+        mips_outdated_ = true;
+        outdated_mask_.fetch_or(kOutdatedBitMips, std::memory_order_release);
+      }
+    }
+    return;
+  }
+  bool is_mip = argument != 0;
   if (is_mip) {
     REX_ASSERT(GetGuestMipsSize() != 0);
     mips_outdated_ = true;
@@ -531,18 +830,27 @@ void TextureCache::Texture::WatchCallback(bool is_mip) {
     base_watch_handle_ = nullptr;
     outdated_mask_.fetch_or(kOutdatedBitBase, std::memory_order_release);
   }
+  if (invalidated_by_gpu && !use_subresource_watches_ && !key_.scaled_resolve) {
+    u32 max_loop_level = 0, array_size = 0;
+    GetSubresourceLoopBounds(max_loop_level, array_size);
+    if (array_size > 0 && array_size <= 64 && (array_size > 1 || max_loop_level > 0)) {
+      promote_to_subresource_watches_ = true;
+    }
+  }
 }
 
 void TextureCache::WatchCallback(void* context, [[maybe_unused]] void* data, u64 argument,
-                                 [[maybe_unused]] bool invalidated_by_gpu) {
+                                 bool invalidated_by_gpu) {
   Texture& texture = *static_cast<Texture*>(context);
-  texture.WatchCallback(argument != 0);
+  texture.WatchCallback(argument, invalidated_by_gpu);
   texture.GetTextureCache().texture_became_outdated_.store(true, std::memory_order_release);
 }
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
+  textures_by_base_page_.clear();
   textures_.clear();
+  overlap_cache_.clear();
   REX_PROFILE_PLOT("gpu/texture_cache/textures", 0);
 }
 
@@ -651,10 +959,53 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     }
     REX_ASSERT(new_texture->GetKey() == key);
     texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
+    overlap_cache_.clear();
+    textures_by_base_page_[key.base_page].push_back(texture);
   }
   REX_PROFILE_PLOT("gpu/texture_cache/textures", textures_.size());
   texture->LogAction("Created");
   return texture;
+}
+
+TextureCache::Texture* TextureCache::FindUniqueTextureAtBasePage(u32 base_page) const {
+  auto it = textures_by_base_page_.find(base_page);
+  if (it == textures_by_base_page_.end() || it->second.size() != 1) {
+    return nullptr;
+  }
+  return it->second.front();
+}
+
+const std::vector<TextureCache::Texture*>& TextureCache::TexturesOverlapping(u32 start,
+                                                                           u32 length) const {
+  // Resolves hit the same ranges every frame; the cache is cleared whenever textures change.
+  // ponytail: linear scan on a miss; index by page if the texture count grows large.
+  const u64 cache_key = (u64(start) << 32) | length;
+  auto [it, inserted] = overlap_cache_.try_emplace(cache_key);
+  if (!inserted) {
+    return it->second;
+  }
+  const u64 end = u64(start) + length;
+  for (const auto& [key, texture] : textures_) {
+    const xenos::GuestTextureLayout& layout = texture->GetGuestLayout();
+    bool overlaps = false;
+    if (key.base_page) {
+      u64 b = u64(key.base_page) << 12;
+      overlaps |= b < end && start < b + layout.base.level_data_extent_bytes;
+    }
+    if (key.mip_page && layout.max_level) {
+      u64 m = u64(key.mip_page) << 12;
+      overlaps |= m < end && start < m + layout.mips_total_extent_bytes;
+    }
+    if (overlaps) {
+      it->second.push_back(texture.get());
+    }
+  }
+  return it->second;
+}
+
+void TextureCache::MarkTextureBaseDirectlyResolved(Texture& texture) {
+  auto watch_lock = GetSharedMemory().AcquireLock();
+  texture.UpdateAndWatch(watch_lock, true, false);
 }
 
 bool TextureCache::LoadTextureData(Texture& texture) {
@@ -778,6 +1129,7 @@ void TextureCache::ResetTextureBindings(bool from_destructor) {
     bindings_reset |= UINT32_C(1) << i;
   }
   texture_bindings_in_sync_ &= ~bindings_reset;
+  texture_bindings_need_outdated_check_ &= ~bindings_reset;
   if (!from_destructor && bindings_reset) {
     UpdateHostTextureBindings(bindings_reset);
   }

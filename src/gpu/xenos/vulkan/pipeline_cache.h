@@ -416,6 +416,16 @@ class VulkanPipelineCache {
   void StorageWriteThread();
   gpu::ShaderStorage<Shader, PipelineStoredDescription> storage_;
 
+  void InitializeDriverPipelineCache(const std::filesystem::path& cache_root, u32 title_id);
+  void SaveDriverPipelineCache();
+  void DestroyDriverPipelineCache();
+  VkPipelineCache driver_pipeline_cache_ = VK_NULL_HANDLE;
+  std::filesystem::path driver_pipeline_cache_path_;
+  std::atomic<u64> driver_pipeline_cache_created_count_{0};
+  u64 driver_pipeline_cache_saved_count_ = 0;
+  std::chrono::steady_clock::time_point driver_pipeline_cache_last_save_{};
+  std::mutex driver_pipeline_cache_save_mutex_;
+
   mutable std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;
   std::priority_queue<PipelineCreationArguments, std::vector<PipelineCreationArguments>,

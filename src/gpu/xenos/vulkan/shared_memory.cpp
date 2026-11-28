@@ -256,19 +256,37 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
   if (upload_page_ranges.empty()) {
     return true;
   }
-  // The ranges are sorted, so front and back bound the barrier.
-  Use(Usage::kTransferDestination,
-      std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
-                     (upload_page_ranges.back().first + upload_page_ranges.back().second -
-                      upload_page_ranges.front().first)
-                         << GetPageSizeLog2()));
-  command_processor_.SubmitBarriers(true);
   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+  // In a render pass whose draws have not read these pages, copy before the render pass instead of
+  // ending it: between a barrier after everything that read the buffer before the render pass and
+  // one before the render pass's reads, shared across all uploads hoisted before that render pass.
+  const bool hoist = last_usage_ == Usage::kRead && !last_written_range_.second &&
+                     command_processor_.CanHoistSharedMemoryUpload(upload_page_ranges);
+  if (hoist) {
+    command_processor_.BeginHoistedCommands();
+    u64 hoist_render_pass_serial = command_processor_.GetHoistRenderPassSerial();
+    if (hoist_render_pass_serial_ != hoist_render_pass_serial) {
+      hoist_render_pass_serial_ = hoist_render_pass_serial;
+      WriteUsageBarrier(Usage::kRead, Usage::kTransferDestination);
+    } else {
+      command_buffer.TruncateHoistedStream(hoist_closing_barrier_offset_);
+    }
+  } else {
+    // The ranges are sorted, so front and back bound the barrier.
+    Use(Usage::kTransferDestination,
+        std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
+                       (upload_page_ranges.back().first + upload_page_ranges.back().second -
+                        upload_page_ranges.front().first)
+                           << GetPageSizeLog2()));
+    command_processor_.SubmitBarriers(true);
+  }
   u64 submission_current = command_processor_.GetCurrentSubmission();
   bool successful = true;
+  u32 total_pages_uploaded = 0;
   upload_regions_.clear();
   VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
   for (auto upload_range : upload_page_ranges) {
+    total_pages_uploaded += upload_range.second;
     u32 upload_range_start = upload_range.first;
     u32 upload_range_length = upload_range.second;
     while (upload_range_length) {
@@ -320,7 +338,36 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
                                    upload_regions_.data());
     upload_regions_.clear();
   }
+  if (hoist) {
+    hoist_closing_barrier_offset_ = command_buffer.GetHoistedStreamSize();
+    WriteUsageBarrier(Usage::kTransferDestination, Usage::kRead);
+    command_processor_.EndHoistedCommands();
+    for (const std::pair<u32, u32>& upload_range : upload_page_ranges) {
+      command_processor_.MarkSharedMemoryReadInRenderPass(upload_range.first << GetPageSizeLog2(),
+                                                          upload_range.second << GetPageSizeLog2());
+    }
+  }
+  command_processor_.RecordSharedMemoryUploadStat(hoist, total_pages_uploaded << GetPageSizeLog2());
   return successful;
+}
+
+void VulkanSharedMemory::WriteUsageBarrier(Usage from, Usage to) {
+  VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+  VkAccessFlags src_access_mask, dst_access_mask;
+  GetUsageMasks(from, src_stage_mask, src_access_mask);
+  GetUsageMasks(to, dst_stage_mask, dst_access_mask);
+  VkBufferMemoryBarrier barrier;
+  barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+  barrier.pNext = nullptr;
+  barrier.srcAccessMask = src_access_mask;
+  barrier.dstAccessMask = dst_access_mask;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.buffer = buffer_;
+  barrier.offset = 0;
+  barrier.size = VK_WHOLE_SIZE;
+  command_processor_.GetDeferredCommandBuffer().CmdVkPipelineBarrier(
+      src_stage_mask, dst_stage_mask, 0, 0, nullptr, 1, &barrier, 0, nullptr);
 }
 
 void VulkanSharedMemory::GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,

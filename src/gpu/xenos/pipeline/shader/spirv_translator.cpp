@@ -171,9 +171,11 @@ u32 SPIRVShaderTranslator::GetModificationRegisterCount() const {
 void SPIRVShaderTranslator::StartTranslation() {
   builder_ = std::make_unique<SPIRVBuilder>(features_.spirv_version, (kSPIRVMagicToolID << 16) | 1,
                                             nullptr);
-  // Vertex shaders always keep NoContraction for position invariance.
-  builder_->SetNoContraction(!IsPixelShader() ||
-                             !GetSPIRVShaderModification().pixel.contraction_allowed);
+  // Vertex shaders keep NoContraction for position invariance unless the title opts out
+  // (on MoltenVK NoContraction turns every FMul/FAdd into an optnone call).
+  builder_->SetNoContraction(IsPixelShader()
+                                 ? !GetSPIRVShaderModification().pixel.contraction_allowed
+                                 : !features_.vertex_contraction_allowed);
 
   builder_->addCapability(IsSPIRVTessEvalShader() ? spv::CapabilityTessellation
                                                   : spv::CapabilityShader);

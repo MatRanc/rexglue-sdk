@@ -17,8 +17,10 @@
 #include <xxhash.h>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <string>
@@ -93,8 +95,11 @@ bool VulkanPipelineCache::Initialize() {
   bool edram_fragment_shader_interlock =
       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
 
+  SPIRVShaderTranslator::Features translator_features(vulkan_device);
+  translator_features.vertex_contraction_allowed =
+      command_processor_.GetXenosSettings().vertex_shader_contraction.Get();
   shader_translator_ = std::make_unique<SPIRVShaderTranslator>(
-      SPIRVShaderTranslator::Features(vulkan_device),
+      translator_features,
       render_target_cache_.IsMSAA2xAttachmentsSupported(),
       render_target_cache_.IsMSAA2xNoAttachmentsSupported(), edram_fragment_shader_interlock,
       render_target_cache_.GetDrawResolutionScaleX(),
@@ -207,6 +212,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       return;
     }
   }
+
+  InitializeDriverPipelineCache(cache_root, title_id);
 
   bool edram_fragment_shader_interlock =
       render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
@@ -474,6 +481,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading_ = false;
     }
+    SaveDriverPipelineCache();
   }
 
   platform::ResetStorageFile(
@@ -500,8 +508,138 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   storage_.write_thread->SetName("Vulkan Storage writer");
 }
 
+void VulkanPipelineCache::InitializeDriverPipelineCache(const std::filesystem::path& cache_root,
+                                                        u32 title_id) {
+  DestroyDriverPipelineCache();
+  if (!command_processor_.GetVulkanSettings().store_pipeline_cache.Get() || cache_root.empty()) {
+    return;
+  }
+  const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+  const VkDevice device = vulkan_device->GetDevice();
+  if (!dfn.vkCreatePipelineCache || !dfn.vkGetPipelineCacheData || !dfn.vkDestroyPipelineCache) {
+    return;
+  }
+
+  const auto& props = vulkan_device->GetProperties();
+  const std::filesystem::path local_dir = cache_root / "shaders" / "local";
+  std::error_code ec;
+  std::filesystem::create_directories(local_dir, ec);
+  if (ec) {
+    return;
+  }
+  driver_pipeline_cache_path_ =
+      local_dir / std::format("{:08X}-{:08X}-{:08X}-{:08X}.vkpc", title_id, props.vendorID,
+                              props.deviceID, props.driverVersion);
+
+  std::vector<u8> initial_data;
+  constexpr u64 kMaxDriverCacheBytes = u64{256} * 1024 * 1024;
+  if (std::filesystem::is_regular_file(driver_pipeline_cache_path_, ec) && !ec) {
+    const u64 file_size = std::filesystem::file_size(driver_pipeline_cache_path_, ec);
+    if (!ec && file_size > 0 && file_size <= kMaxDriverCacheBytes) {
+      std::ifstream in(driver_pipeline_cache_path_, std::ios::binary);
+      if (in) {
+        initial_data.resize(static_cast<size_t>(file_size));
+        if (!in.read(reinterpret_cast<char*>(initial_data.data()),
+                     static_cast<std::streamsize>(file_size))) {
+          initial_data.clear();
+        }
+      }
+    }
+  }
+
+  VkPipelineCacheCreateInfo cache_info = {};
+  cache_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  cache_info.initialDataSize = initial_data.size();
+  cache_info.pInitialData = initial_data.empty() ? nullptr : initial_data.data();
+  if (dfn.vkCreatePipelineCache(device, &cache_info, nullptr, &driver_pipeline_cache_) !=
+      VK_SUCCESS) {
+    if (!initial_data.empty()) {
+      cache_info.initialDataSize = 0;
+      cache_info.pInitialData = nullptr;
+      dfn.vkCreatePipelineCache(device, &cache_info, nullptr, &driver_pipeline_cache_);
+    }
+  }
+  if (driver_pipeline_cache_ != VK_NULL_HANDLE) {
+    driver_pipeline_cache_created_count_.store(0, std::memory_order_relaxed);
+    driver_pipeline_cache_saved_count_ = 0;
+    driver_pipeline_cache_last_save_ = std::chrono::steady_clock::now();
+    if (!initial_data.empty()) {
+      REXGPU_INFO("Vulkan driver pipeline cache: loaded {} KB from {}", initial_data.size() >> 10,
+                  rex::string::PathToUTF8(driver_pipeline_cache_path_));
+    }
+  }
+}
+
+void VulkanPipelineCache::SaveDriverPipelineCache() {
+  std::lock_guard<std::mutex> lock(driver_pipeline_cache_save_mutex_);
+  if (driver_pipeline_cache_ == VK_NULL_HANDLE || driver_pipeline_cache_path_.empty()) {
+    return;
+  }
+  const u64 created = driver_pipeline_cache_created_count_.load(std::memory_order_acquire);
+  if (created == driver_pipeline_cache_saved_count_) {
+    return;
+  }
+  const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+  const VkDevice device = vulkan_device->GetDevice();
+  size_t data_size = 0;
+  if (dfn.vkGetPipelineCacheData(device, driver_pipeline_cache_, &data_size, nullptr) !=
+          VK_SUCCESS ||
+      data_size == 0) {
+    return;
+  }
+  constexpr size_t kMaxDriverCacheBytes = size_t{256} * 1024 * 1024;
+  if (data_size > kMaxDriverCacheBytes) {
+    driver_pipeline_cache_saved_count_ = created;
+    return;
+  }
+  std::vector<u8> data(data_size);
+  if (dfn.vkGetPipelineCacheData(device, driver_pipeline_cache_, &data_size, data.data()) !=
+          VK_SUCCESS ||
+      data_size == 0) {
+    return;
+  }
+  const std::filesystem::path tmp_path = driver_pipeline_cache_path_.string() + ".tmp";
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out || !out.write(reinterpret_cast<const char*>(data.data()),
+                           static_cast<std::streamsize>(data_size))) {
+      std::error_code ec;
+      std::filesystem::remove(tmp_path, ec);
+      return;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, driver_pipeline_cache_path_, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+    return;
+  }
+  driver_pipeline_cache_saved_count_ = created;
+  driver_pipeline_cache_last_save_ = std::chrono::steady_clock::now();
+  REXGPU_INFO("Vulkan driver pipeline cache: saved {} KB ({} pipelines)", data_size >> 10, created);
+}
+
+void VulkanPipelineCache::DestroyDriverPipelineCache() {
+  SaveDriverPipelineCache();
+  std::lock_guard<std::mutex> lock(driver_pipeline_cache_save_mutex_);
+  if (driver_pipeline_cache_ != VK_NULL_HANDLE) {
+    const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+    if (vulkan_device) {
+      vulkan_device->GetFunctions().vkDestroyPipelineCache(vulkan_device->GetDevice(),
+                                                           driver_pipeline_cache_, nullptr);
+    }
+    driver_pipeline_cache_ = VK_NULL_HANDLE;
+  }
+  driver_pipeline_cache_path_.clear();
+  driver_pipeline_cache_created_count_.store(0, std::memory_order_relaxed);
+  driver_pipeline_cache_saved_count_ = 0;
+}
+
 void VulkanPipelineCache::ShutdownShaderStorage() {
   storage_.Shutdown();
+  DestroyDriverPipelineCache();
 }
 
 void VulkanPipelineCache::EndSubmission() {
@@ -548,6 +686,14 @@ void VulkanPipelineCache::EndSubmission() {
   }
 
   ProcessDeferredPipelineDestructions(false);
+
+  if (driver_pipeline_cache_ != VK_NULL_HANDLE &&
+      driver_pipeline_cache_created_count_.load(std::memory_order_relaxed) !=
+          driver_pipeline_cache_saved_count_ &&
+      std::chrono::steady_clock::now() - driver_pipeline_cache_last_save_ >=
+          std::chrono::seconds(30)) {
+    SaveDriverPipelineCache();
+  }
 }
 
 void VulkanPipelineCache::Shutdown() {
@@ -858,7 +1004,10 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
   }
 
-  bool use_async = command_processor_.GetXenosSettings().async_shader_compilation.Get() &&
+  bool memexport_used = vertex_shader->GetShader().GetMemExportEMWritten() != 0 ||
+                        (pixel_shader && pixel_shader->GetShader().GetMemExportEMWritten() != 0);
+  bool use_async = !memexport_used &&
+                   command_processor_.GetXenosSettings().async_shader_compilation.Get() &&
                    !creation_threads_.empty() && pixel_shader &&
                    placeholder_pixel_shader_ != VK_NULL_HANDLE;
   u8 async_priority = pipeline_priority::kPriorityLowest;
@@ -1197,7 +1346,9 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
   description_out.primitive_restart = primitive_processing_result.host_primitive_reset_enabled;
 
   description_out.depth_clamp_enable =
-      device_properties.depthClamp && regs.Get<xenos::reg::PA_CL_CLIP_CNTL>().clip_disable;
+      device_properties.depthClamp &&
+      (regs.Get<xenos::reg::PA_CL_CLIP_CNTL>().clip_disable ||
+       command_processor_.GetXenosSettings().force_depth_clamp.Get());
 
   // Tessellated patch draws are always polygonal, even when the major mode is not explicit.
   bool primitive_polygonal = tessellated ? true : draw_state::IsPrimitivePolygonal(regs);
@@ -3092,8 +3243,9 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
   VkPipeline pipeline;
-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
-                                                         &pipeline_create_info, nullptr, &pipeline);
+  VkResult create_result = dfn.vkCreateGraphicsPipelines(
+      device, creating_placeholder ? VK_NULL_HANDLE : driver_pipeline_cache_, 1,
+      &pipeline_create_info, nullptr, &pipeline);
   if (create_result != VK_SUCCESS) {
     u64 ps_hash = creation_arguments.pixel_shader
                       ? creation_arguments.pixel_shader->GetShader().GetUcodeDataHash()
@@ -3120,6 +3272,7 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
   if (creating_placeholder) {
     creation_arguments.pipeline->second.is_placeholder.store(true, std::memory_order_release);
   } else {
+    driver_pipeline_cache_created_count_.fetch_add(1, std::memory_order_release);
     creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
     if (was_placeholder && old_pipeline != VK_NULL_HANDLE) {
       std::lock_guard<std::mutex> lock(deferred_destroy_lock_);

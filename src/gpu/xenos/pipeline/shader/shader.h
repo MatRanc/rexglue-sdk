@@ -843,6 +843,8 @@ class REX_GPU_XENOS_API Shader : public rex::NonCopyable {
   std::set<u32> memexport_stream_constants_;
 
   std::unordered_map<u64, std::unique_ptr<Translation>> translations_;
+  Translation* last_translation_ = nullptr;
+  u64 last_translation_modification_ = 0;
 
   u32 ucode_storage_index_ = UINT32_MAX;
 

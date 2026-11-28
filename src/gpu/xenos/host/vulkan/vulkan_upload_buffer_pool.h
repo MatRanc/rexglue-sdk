@@ -31,7 +31,7 @@ class VulkanUploadBufferPool : public GraphicsUploadBufferPool {
    * @param page_size The page size in bytes before rounding.
    */
   VulkanUploadBufferPool(const VulkanDevice* vulkan_device, VkBufferUsageFlags usage,
-                         size_t page_size = kDefaultPageSize);
+                         size_t page_size = kDefaultPageSize, size_t extra_tail_bytes = 0);
 
   u8* Request(u64 submission_index, size_t size, size_t alignment, VkBuffer& buffer_out,
               VkDeviceSize& offset_out);
@@ -71,6 +71,7 @@ class VulkanUploadBufferPool : public GraphicsUploadBufferPool {
   u32 memory_type_ = UINT32_MAX;
 
   VkBufferUsageFlags usage_;
+  size_t extra_tail_bytes_ = 0;
 };
 
 }  // namespace vulkan

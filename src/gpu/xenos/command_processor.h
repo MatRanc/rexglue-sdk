@@ -264,6 +264,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   virtual void SyncCoherency();
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
+  virtual void FlushPendingMemexportReadbacks() {}
 
   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
   virtual void OnPrimaryBufferEnd() {}

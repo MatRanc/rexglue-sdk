@@ -21,6 +21,7 @@
 #include "gpu/xenos/vulkan/shader.h"
 #include "gpu/xenos/vulkan/shared_memory.h"
 #include <rex/hash.h>
+#include "gpu/xenos/host/vulkan/linked_type_descriptor_set_allocator.h"
 #include "gpu/xenos/host/vulkan/vulkan_mem_alloc.h"
 
 namespace rex::gpu::vulkan {
@@ -89,6 +90,8 @@ class VulkanTextureCache final : public TextureCache {
    * @param used_texture_mask Mask of used fetch constants.
    */
   void RequestTextures(u32 used_texture_mask) override;
+  /** Records that the textures of the current draw are sampled in the current render pass. */
+  void MarkTexturesSampledInRenderPass(u32 used_texture_mask, u64 hoist_render_pass_serial);
 
   VkImageView GetActiveBindingOrNullImageView(u32 fetch_constant_index,
                                               xenos::FetchOpDimension dimension, bool is_signed);
@@ -139,6 +142,51 @@ class VulkanTextureCache final : public TextureCache {
   void UseScaledResolveBufferForRead();
   void UseScaledResolveBufferForWrite(u64 written_start_scaled, u64 written_length_scaled);
 
+  /**
+   * Attempts a direct VkImage->VkImage copy from a 1x MSAA color render target into a uniquely
+   * matching existing 2D texture at copy_dest_base, bypassing DumpRenderTargets + ResolveCopy +
+   * TextureLoad when readback_resolve == "none" and host VkFormats match bit-for-bit.
+   */
+  std::string DebugDescribeTexturesAt(u32 address) const {  // TEMP diagnostic
+    auto* list = TexturesAtBasePage((address & 0x1FFFFFFF) >> 12);
+    if (!list) return "none";
+    std::string out;
+    for (const Texture* t : *list) {
+      const TextureKey k = t->GetKey();
+      out += std::format("[f{} {}x{}x{} mip{} st{}]", static_cast<u32>(k.format), k.GetWidth(),
+                         k.GetHeight(), k.depth_or_array_size_minus_1 + 1, k.mip_max_level,
+                         static_cast<const VulkanTexture*>(t)->GetDirectStorageFormat() != VK_FORMAT_UNDEFINED);
+    }
+    return out;
+  }
+  /**
+   * Resolves a 1x k_8_8_8_8 color render target region straight into the base level of the only
+   * texture that owns the destination memory (tiled 2D, k_8_8_8_8, same endianness), applying the
+   * red/blue swap in a compute shader. Skips the EDRAM dump, the resolve copy and the reload of the
+   * whole texture. Shared memory is left stale, as with TryDirectResolveFromColorImage.
+   */
+  u32 direct_resolve_fail_[24] = {};  // TEMP diag
+  bool TryDirectResolve8888ToTexture(u32 copy_dest_base, u32 dest_start, u32 dest_length,
+                                     u32 dest_pitch_pixels, u32 dest_offset_x, u32 dest_offset_y,
+                                     u32 dest_endian, bool swap, VkImage src_image,
+                                     VkDescriptorSet src_descriptor_set,
+                                     VkDescriptorSetLayout src_descriptor_set_layout, u32 src_x,
+                                     u32 src_y, u32 width, u32 height,
+                                     VkPipelineStageFlags& src_stage_mask_inout,
+                                     VkAccessFlags& src_access_mask_inout,
+                                     VkImageLayout& src_layout_inout, bool& aliased_out,
+                                     void*& target_out, bool is_depth = false);
+  /** After the full resolve of an aliased TryDirectResolve8888ToTexture target. */
+  void MarkDirectResolveTargetUpToDate(void* texture);
+
+  bool TryDirectResolveFromColorImage(u32 copy_dest_base, xenos::ColorFormat copy_dest_format,
+                                      xenos::ColorRenderTargetFormat src_rt_format,
+                                      VkImage src_image, VkFormat src_vk_format, u32 src_x,
+                                      u32 src_y, u32 width, u32 height,
+                                      VkPipelineStageFlags& src_stage_mask_inout,
+                                      VkAccessFlags& src_access_mask_inout,
+                                      VkImageLayout& src_layout_inout);
+
  protected:
   bool IsSignedVersionSeparateForFormat(TextureKey key) const override;
   bool IsScaledResolveSupportedForFormat(TextureKey key) const override;
@@ -176,6 +224,7 @@ class VulkanTextureCache final : public TextureCache {
     bool block_compressed = false; /**< True when kept compressed with the guest block size. */
 
     bool linear_filterable = false;
+    bool storage_image_supported = false;
   };
 
   struct HostFormatPair {
@@ -187,9 +236,16 @@ class VulkanTextureCache final : public TextureCache {
 
   class VulkanTexture final : public Texture {
    public:
+    /** Hoist render pass serial of the last render pass a draw sampled this texture in. */
+    u64 hoist_sampled_serial = 0;
+    /** 32x32 tiles a stale texture got from direct resolves in this frame. */
+    std::vector<bool> direct_resolve_coverage;
+    u64 direct_resolve_coverage_frame = 0;
+
     enum class Usage : u8 {
       kUndefined,
       kTransferDestination,
+      kComputeStorageWrite,
       kGuestShaderSampled,
       kSwapSampled,
     };
@@ -203,10 +259,13 @@ class VulkanTextureCache final : public TextureCache {
      * @param track_usage Whether usage transitions are tracked.
      */
     explicit VulkanTexture(VulkanTextureCache& texture_cache, const TextureKey& key, VkImage image,
-                           VmaAllocation allocation, bool track_usage = true);
+                           VmaAllocation allocation, bool track_usage = true,
+                           VkFormat direct_storage_format = VK_FORMAT_UNDEFINED);
     ~VulkanTexture();
 
     VkImage GetImage() const { return image_; }
+    VkFormat GetDirectStorageFormat() const { return direct_storage_format_; }
+    VkDescriptorSet GetOrCreateDirectStorageDescriptorSet(u32 mip_level);
 
     /**
      * Sets the usage without a transition, the caller inserts the barrier.
@@ -266,10 +325,15 @@ class VulkanTextureCache final : public TextureCache {
 
     VkImage image_;
     VmaAllocation allocation_;
+    VkFormat direct_storage_format_ = VK_FORMAT_UNDEFINED;
 
     Usage usage_ = Usage::kUndefined;
 
     std::unordered_map<ViewKey, VkImageView, ViewKey::Hasher> views_;
+    ViewKey last_view_key_{};
+    VkImageView last_view_ = VK_NULL_HANDLE;
+    std::array<VkImageView, xenos::kTextureMaxMips> direct_storage_views_{};
+    std::array<VkDescriptorSet, xenos::kTextureMaxMips> direct_storage_descriptor_sets_{};
     std::unique_ptr<VulkanTexture> texture_3d_as_2d_;
     VkImageView image_view_3d_as_2d_unsigned_ = VK_NULL_HANDLE;
     VkImageView image_view_3d_as_2d_signed_ = VK_NULL_HANDLE;
@@ -349,6 +413,49 @@ class VulkanTextureCache final : public TextureCache {
   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_{};
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_scaled_{};
+
+  enum DirectLoadShaderIndex : u8 {
+    kDirectLoad32bpb,
+    kDirectLoad64bpb,
+    kDirectLoad128bpb,
+    kDirectLoadDepthUnorm,
+    kDirectLoadCount,
+  };
+  struct DirectLoadConstants {
+    u32 guest_offset_bytes;
+    u32 guest_layer_stride;
+    u32 guest_pitch;
+    u32 flags;
+    u32 width;
+    u32 height;
+    u32 packed_x;
+    u32 packed_y;
+    u32 base_layer;
+    u32 layer_count;
+  };
+  bool InitializeDirectLoad();
+  VkFormat GetDirectStorageFormat(TextureKey key) const;
+  bool TryDirectLoadHostTextureData(
+      VulkanTexture& vulkan_texture, LoadShaderIndex load_shader, u32 level_first, u32 level_last,
+      u32 level_packed,
+      const std::array<u64, Texture::kMaxSubresourceLoopLevels>& loop_level_layer_masks,
+      u32 array_size);
+
+  bool direct_load_supported_ = false;
+  // [0] k_8_8_8_8 color, [1] kD24S8 depth.
+  VkPipelineLayout direct_resolve_layout_[2] = {};
+  VkPipeline direct_resolve_pipeline_[2] = {};
+  bool direct_resolve_init_tried_[2] = {};
+  bool direct_storage_format_supported_[3] = {};
+  VkDescriptorSetLayout direct_load_storage_image_set_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout direct_load_pipeline_layout_ = VK_NULL_HANDLE;
+  std::array<VkPipeline, kDirectLoadCount> direct_load_pipelines_{};
+  VkDescriptorPool direct_load_source_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet direct_load_source_descriptor_set_ = VK_NULL_HANDLE;
+  static const VkDescriptorPoolSize kDirectStorageImagePoolSize;
+  std::unique_ptr<gpu::vulkan::LinkedTypeDescriptorSetAllocator>
+      direct_storage_descriptor_allocator_;
+  std::vector<VkDescriptorSet> direct_storage_descriptor_sets_free_;
 
   std::array<VkDeviceMemory, 2> null_images_memory_{};
   VkImage null_image_2d_array_cube_ = VK_NULL_HANDLE;

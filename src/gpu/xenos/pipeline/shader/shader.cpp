@@ -78,24 +78,37 @@ std::pair<std::filesystem::path, std::filesystem::path> Shader::Translation::Dum
 }
 
 Shader::Translation* Shader::GetOrCreateTranslation(u64 modification, bool* is_new) {
+  if (last_translation_ && last_translation_modification_ == modification) {
+    if (is_new) {
+      *is_new = false;
+    }
+    return last_translation_;
+  }
   auto it = translations_.find(modification);
   if (it != translations_.end()) {
     if (is_new) {
       *is_new = false;
     }
-    return it->second.get();
+    last_translation_ = it->second.get();
+    last_translation_modification_ = modification;
+    return last_translation_;
   }
   auto inserted = translations_.emplace(modification, CreateTranslationInstance(modification));
   if (is_new) {
     *is_new = true;
   }
-  return inserted.first->second.get();
+  last_translation_ = inserted.first->second.get();
+  last_translation_modification_ = modification;
+  return last_translation_;
 }
 
 void Shader::DestroyTranslation(u64 modification) {
   auto it = translations_.find(modification);
   if (it == translations_.end()) {
     return;
+  }
+  if (last_translation_ == it->second.get()) {
+    last_translation_ = nullptr;
   }
   translations_.erase(it);
 }

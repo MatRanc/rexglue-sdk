@@ -356,6 +356,9 @@ class SPIRVShaderTranslator : public ShaderTranslator {
 
     bool demote_to_helper_invocation;
     bool sample_rate_shading;
+
+    // Lets the host compiler fuse multiply-adds in vertex shaders (not position invariant).
+    bool vertex_contraction_allowed = false;
   };
 
   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,

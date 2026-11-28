@@ -27,13 +27,37 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(i32, device, -1, "Physical device index, -1 selects automatically", Range{-1, 15},
               kStartupOnly);
   REX_SETTING(bool, readback_resolve, false, "Read render to texture results on the CPU");
+  REX_SETTING(u32, readback_resolve_max_bytes, 0,
+              "Skip CPU readback for resolves larger than this many bytes (0 = no limit). Lets "
+              "titles keep small lighting/exposure readbacks while skipping full-screen scene RTs");
+  REX_SETTING(bool, store_pipeline_cache, true,
+              "Persist Vulkan driver pipeline cache (.vkpc) under app.cache_root to speed up "
+              "subsequent launches and reduce compilation stutters",
+              kRestart);
   REX_SETTING(bool, readback_memexport, false,
               "Read data written by memory export in shaders on the CPU");
+  REX_SETTING(u32, readback_memexport_max_bytes, 0,
+              "Skip CPU readback for memexport draws larger than this many bytes (0 = no limit). "
+              "Lets titles keep small CPU-read memexports while skipping large GPU-only ones");
   REX_SETTING(bool, async_skip_incomplete_frames, true,
               "When async shader compilation is enabled, skip presenting frames that used "
               "placeholder pipelines to avoid visible flashing");
   REX_SETTING(bool, submit_on_primary_buffer_end, true,
               "Submit command buffer when PM4 primary buffer ends");
+  REX_SETTING(bool, hoist_shared_memory_uploads, true,
+              "Record shared memory uploads before the current render pass when no draw in it has "
+              "read the uploaded pages, instead of ending the render pass for every upload");
+  REX_SETTING(bool, direct_resolve_ignore_aliases, false,
+              "Resolve straight into the target texture even when other textures share its memory, "
+              "without updating guest memory for them. Faster; wrong for titles that read one "
+              "aliased render target through another");
+  REX_SETTING(bool, hoist_texture_loads, true,
+              "Untile textures before the current render pass when no draw in it has sampled them, "
+              "instead of ending the render pass for every texture load");
+  REX_SETTING(bool, threaded_submission, true,
+              "Record Vulkan command buffers from deferred commands and submit them on a dedicated "
+              "thread instead of the GPU command processor thread",
+              kRestart);
   REX_SETTING(bool, dynamic_rendering, true,
               "Use VK_KHR_dynamic_rendering when the device supports it, render passes otherwise");
   REX_SETTING(i32, pipeline_creation_threads, -1,
@@ -73,6 +97,9 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(bool, log_debug_messages, true, "Log Vulkan debug messages");
   REX_SETTING(bool, log_draw_prim_types, false,
               "Log a per-primitive-type draw count every 5 seconds (diagnostic)");
+  REX_SETTING(bool, log_perf_stats, false,
+              "Log GPU frame, render-pass, memexport, and resolve readback stats every 5 seconds "
+              "(diagnostic)");
   REX_SETTING(bool, render_pass_clear, true, "Clear render pass during presentation");
   REX_SETTING(bool, allow_present_mode_immediate, true, "Allow immediate present mode (no vsync)");
   REX_SETTING(bool, allow_present_mode_mailbox, true,

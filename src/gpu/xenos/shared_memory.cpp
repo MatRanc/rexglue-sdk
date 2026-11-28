@@ -190,6 +190,8 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(const ScopeGuard&, u32 
     }
     node->range = range;
     node->range_node_next = nullptr;
+    node->page_first = watch_page_first;
+    node->page_last = watch_page_last;
     if (node_previous != nullptr) {
       node_previous->range_node_next = node;
     } else {
@@ -212,6 +214,10 @@ void SharedMemory::UnwatchMemoryRange(WatchHandle handle) {
   UnlinkWatchRange(reinterpret_cast<WatchRange*>(handle));
 }
 
+void SharedMemory::UnwatchMemoryRangeLocked(const ScopeGuard&, WatchHandle handle) {
+  UnlinkWatchRange(reinterpret_cast<WatchRange*>(handle));
+}
+
 void SharedMemory::FireWatches(u32 page_first, u32 page_last, bool invalidated_by_gpu) {
   auto lock = AcquireLock();
   FireWatchesLocked(page_first, page_last, invalidated_by_gpu);
@@ -231,10 +237,11 @@ void SharedMemory::FireWatchesLocked(u32 page_first, u32 page_last, bool invalid
   for (u32 i = bucket_first; i <= bucket_last; ++i) {
     WatchNode* node = watch_buckets_[i];
     while (node != nullptr) {
+      const bool overlaps = page_first <= node->page_last && page_last >= node->page_first;
       WatchRange* range = node->range;
       // Fetch the next node first, since the callback breaks the links.
       node = node->bucket_node_next;
-      if (page_first <= range->page_last && page_last >= range->page_first) {
+      if (overlaps) {
         range->callback(range->callback_context, range->callback_data, range->callback_argument,
                         invalidated_by_gpu);
         UnlinkWatchRange(range);
@@ -472,6 +479,32 @@ bool SharedMemory::ArePagesValidUnlocked(u32 start, u32 length) const {
     const u64 valid = std::atomic_ref<u64>(const_cast<u64&>(system_page_flags_valid_[i]))
                           .load(std::memory_order_acquire);
     if ((valid & want) != want) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool SharedMemory::IsRangeValid(u32 start, u32 length) const {
+  if (!length) {
+    return true;
+  }
+  if (start > kBufferSize || (kBufferSize - start) < length) {
+    return false;
+  }
+  const u32 page_first = start >> page_size_log2_;
+  const u32 page_last = (start + length - 1) >> page_size_log2_;
+  const u32 block_first = page_first >> 6;
+  const u32 block_last = page_last >> 6;
+  for (u32 i = block_first; i <= block_last; ++i) {
+    u64 valid_mask = UINT64_MAX;
+    if (i == block_first) {
+      valid_mask &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
+    }
+    if (i == block_last && (page_last & 63) != 63) {
+      valid_mask &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if ((system_page_flags_valid_[i] & valid_mask) != valid_mask) {
       return false;
     }
   }

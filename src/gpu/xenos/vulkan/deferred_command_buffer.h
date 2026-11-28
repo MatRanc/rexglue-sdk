@@ -21,6 +21,28 @@
 #include "gpu/xenos/host/vulkan/api.h"
 #include "gpu/xenos/host/deferred_stream.h"
 
+// TEMP GPU cost attribution: MW_SKIP=letters skips recording those GPU jobs.
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <cstdio>
+// Reads /tmp/mw_skip (letters) at most every 250 ms so experiments toggle live in one session.
+inline bool MwSkip(char c) {
+  static char flags[32] = {};
+  static std::chrono::steady_clock::time_point next{};
+  auto now = std::chrono::steady_clock::now();
+  if (now >= next) {
+    next = now + std::chrono::milliseconds(250);
+    flags[0] = 0;
+    if (FILE* f = std::fopen("/tmp/mw_skip", "r")) {
+      size_t n = std::fread(flags, 1, sizeof(flags) - 1, f);
+      flags[n] = 0;
+      std::fclose(f);
+    }
+  }
+  return std::strchr(flags, c) != nullptr;
+}
+
 namespace rex::gpu::vulkan {
 
 class VulkanCommandProcessor;
@@ -32,6 +54,30 @@ class DeferredCommandBuffer {
 
   void Reset();
   void Execute(VkCommandBuffer command_buffer);
+
+  struct Streams {
+    std::vector<uintmax_t> main;
+    std::vector<uintmax_t> hoisted;
+  };
+  void TakeStreams(Streams& streams) {
+    command_stream_.Vector().swap(streams.main);
+    hoisted_stream_.Vector().swap(streams.hoisted);
+    Reset();
+  }
+  void ExecuteStreams(VkCommandBuffer command_buffer, const Streams& streams) const {
+    ExecuteStream(command_buffer, streams.main.data(), streams.main.size(), streams.hoisted.data());
+  }
+
+  size_t CmdHoistPoint();
+  void SetWritingHoisted(bool hoisted) {
+    write_stream_ = hoisted ? &hoisted_stream_ : &command_stream_;
+  }
+  size_t GetHoistedStreamSize() const { return hoisted_stream_.Size(); }
+  void TruncateHoistedStream(size_t size) {
+    REX_ASSERT(size <= hoisted_stream_.Size());
+    hoisted_stream_.Resize(size);
+  }
+  void ExtendHoistPoint(size_t hoist_point);
 
   // render_pass_begin->pNext must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
@@ -214,6 +260,36 @@ class DeferredCommandBuffer {
         regions, sizeof(VkBufferImageCopy) * region_count);
   }
 
+  void CmdVkCopyImageToBuffer(VkImage src_image, VkImageLayout src_image_layout,
+                              VkBuffer dst_buffer, u32 region_count,
+                              const VkBufferImageCopy* regions) {
+    const size_t header_size =
+        rex::RoundUpPow2(sizeof(ArgsVkCopyImageToBuffer), alignof(VkBufferImageCopy));
+    u8* args_ptr = reinterpret_cast<u8*>(WriteCommand(
+        Command::kVkCopyImageToBuffer, header_size + sizeof(VkBufferImageCopy) * region_count));
+    auto& args = *reinterpret_cast<ArgsVkCopyImageToBuffer*>(args_ptr);
+    args.src_image = src_image;
+    args.src_image_layout = src_image_layout;
+    args.dst_buffer = dst_buffer;
+    args.region_count = region_count;
+    std::memcpy(args_ptr + header_size, regions, sizeof(VkBufferImageCopy) * region_count);
+  }
+
+  void CmdVkCopyImage(VkImage src_image, VkImageLayout src_image_layout, VkImage dst_image,
+                      VkImageLayout dst_image_layout, u32 region_count,
+                      const VkImageCopy* regions) {
+    const size_t header_size = rex::RoundUpPow2(sizeof(ArgsVkCopyImage), alignof(VkImageCopy));
+    u8* args_ptr = reinterpret_cast<u8*>(
+        WriteCommand(Command::kVkCopyImage, header_size + sizeof(VkImageCopy) * region_count));
+    auto& args = *reinterpret_cast<ArgsVkCopyImage*>(args_ptr);
+    args.src_image = src_image;
+    args.src_image_layout = src_image_layout;
+    args.dst_image = dst_image;
+    args.dst_image_layout = dst_image_layout;
+    args.region_count = region_count;
+    std::memcpy(args_ptr + header_size, regions, sizeof(VkImageCopy) * region_count);
+  }
+
   void CmdVkCopyQueryPoolResults(VkQueryPool query_pool, u32 first_query, u32 query_count,
                                  VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize stride,
                                  VkQueryResultFlags flags) {
@@ -365,6 +441,8 @@ class DeferredCommandBuffer {
     kVkClearColorImage,
     kVkCopyBuffer,
     kVkCopyBufferToImage,
+    kVkCopyImageToBuffer,
+    kVkCopyImage,
     kVkCopyQueryPoolResults,
     kVkDispatch,
     kVkDraw,
@@ -383,6 +461,7 @@ class DeferredCommandBuffer {
     kVkSetStencilReference,
     kVkSetStencilWriteMask,
     kVkSetViewport,
+    kHoistedCommands,
   };
 
   using Stream = gpu::DeferredStream<Command>;
@@ -471,6 +550,14 @@ class DeferredCommandBuffer {
     static_assert(alignof(VkBufferCopy) <= alignof(uintmax_t));
   };
 
+  struct ArgsVkCopyImageToBuffer {
+    VkImage src_image;
+    VkImageLayout src_image_layout;
+    VkBuffer dst_buffer;
+    u32 region_count;
+    // Followed by aligned VkBufferImageCopy[].
+  };
+
   struct ArgsVkCopyBufferToImage {
     VkBuffer src_buffer;
     VkImage dst_image;
@@ -478,6 +565,16 @@ class DeferredCommandBuffer {
     u32 region_count;
     // Followed by aligned VkBufferImageCopy[].
     static_assert(alignof(VkBufferImageCopy) <= alignof(uintmax_t));
+  };
+
+  struct ArgsVkCopyImage {
+    VkImage src_image;
+    VkImageLayout src_image_layout;
+    VkImage dst_image;
+    VkImageLayout dst_image_layout;
+    u32 region_count;
+    // Followed by aligned VkImageCopy[].
+    static_assert(alignof(VkImageCopy) <= alignof(uintmax_t));
   };
 
   struct ArgsVkCopyQueryPoolResults {
@@ -565,6 +662,11 @@ class DeferredCommandBuffer {
     u32 mask_reference;
   };
 
+  struct ArgsHoistedCommands {
+    size_t begin;
+    size_t end;
+  };
+
   struct ArgsVkSetViewport {
     u32 first_viewport;
     u32 viewport_count;
@@ -573,11 +675,15 @@ class DeferredCommandBuffer {
   };
 
   void* WriteCommand(Command command, size_t arguments_size_bytes);
+  void ExecuteStream(VkCommandBuffer command_buffer, const uintmax_t* stream,
+                     size_t stream_remaining, const uintmax_t* hoisted_stream) const;
 
   const VulkanCommandProcessor& command_processor_;
 
   /** uintmax_t elements give uint64_t and pointer alignment to all structures. */
   Stream command_stream_;
+  Stream hoisted_stream_;
+  Stream* write_stream_ = &command_stream_;
 };
 
 }  // namespace rex::gpu::vulkan

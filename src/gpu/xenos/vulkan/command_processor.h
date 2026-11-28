@@ -12,11 +12,15 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -24,6 +28,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/platform/thread.h>
 #include <rex/types.h>
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/pipeline/shader/spirv_translator.h"
@@ -218,6 +223,38 @@ class VulkanCommandProcessor : public CommandProcessor {
    * pipeline barriers that are not part of it. The submission must be open.
    */
   void EndRenderPass();
+  bool IsInRenderPass() const { return in_render_pass_; }
+
+  bool CanHoistSharedMemoryUpload(
+      const std::vector<std::pair<u32, u32>>& upload_page_ranges) const;
+  u64 GetHoistRenderPassSerial() const { return hoist_render_pass_serial_; }
+  /** Commands reading shared memory can move to the hoist point: no draw in the render pass wrote
+   * guest memory (memexport). */
+  bool CanHoistSharedMemoryRead() const {
+    return hoist_render_pass_ && in_render_pass_ &&
+           hoist_memexport_serial_ != hoist_render_pass_serial_;
+  }
+  void BeginHoistedCommands() { deferred_command_buffer_.SetWritingHoisted(true); }
+  void EndHoistedCommands() {
+    deferred_command_buffer_.SetWritingHoisted(false);
+    deferred_command_buffer_.ExtendHoistPoint(hoist_point_);
+  }
+  void MarkSharedMemoryReadInRenderPass(u32 start, u32 length);
+  void InvalidateTextureDescriptorSetCache();
+  void RecordSharedMemoryUploadStat(bool hoisted, u32 bytes);
+  void RecordTextureLoadStat(u32 slice_dispatches, u32 copy_regions);
+  void RecordTextureLoadHoisted() { ++perf_stats_.tex_hoisted; }
+  void RecordDeferredResolveClearStat();
+  void RecordTransferPassStat(bool is_resolve_clear);
+  bool IsXrayRecording() const { return xray_state_ == 1; }
+  void RecordXrayTransfer(bool from_resolve_clear, bool src_is_depth, u32 src_fmt, u32 src_pitch,
+                          u32 src_base, u32 src_msaa, bool dst_is_depth, u32 dst_fmt, u32 dst_pitch,
+                          u32 dst_base, u32 dst_msaa);
+  void RecordXrayTextureLoad(u32 guest_format, u32 load_shader, bool two_pass, u32 width,
+                             u32 height, u32 mip_max, u32 array_size, bool subres_watch,
+                             u32 slices, u32 copies);
+  static bool CompileGLSLComputeToSPIRV(std::string_view source, std::vector<u32>& spirv_out,
+                                        std::string& error_out);
 
   VkDescriptorSetLayout GetSingleTransientDescriptorLayout(
       SingleTransientDescriptorLayout transient_descriptor_layout) const {
@@ -264,7 +301,7 @@ class VulkanCommandProcessor : public CommandProcessor {
                                     bool keep_dynamic_stencil_mask_ref = false);
   void BindExternalComputePipeline(VkPipeline pipeline);
   void SetViewport(const VkViewport& viewport);
-  void SetScissor(const VkRect2D& scissor);
+  void SetScissor(const VkRect2D& scissor_in);
 
  protected:
   bool SetupContext() override;
@@ -309,6 +346,18 @@ class VulkanCommandProcessor : public CommandProcessor {
     size_t bind_offset;
     u32 bind_count;
   };
+
+  struct SubmissionJob {
+    u64 submission;
+    DeferredCommandBuffer::Streams streams;
+    CommandBuffer command_buffer;
+    VkFence fence;
+    std::vector<VkSemaphore> wait_semaphores;
+    std::vector<VkPipelineStageFlags> wait_stage_masks;
+  };
+  void SubmissionThread();
+  void AwaitSubmissionThread(u64 submission);
+  void ShutdownSubmissionThread();
 
   union TextureDescriptorSetLayoutKey {
     u32 key;
@@ -448,8 +497,21 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool CanEndSubmissionImmediately() const;
 
   void ClearTransientDescriptorPools();
+  void ClearTextureDescriptorSetCache(bool recycle_to_transient_used = false);
+  VkDescriptorSet FindCachedTextureDescriptorSet(
+      bool is_vertex, u32 texture_count, u32 sampler_count,
+      const VkDescriptorImageInfo* texture_image_info,
+      const VkDescriptorImageInfo* sampler_image_info, u64& hash_out) const;
+  void CacheTextureDescriptorSet(bool is_vertex, u32 texture_count, u32 sampler_count,
+                                 const VkDescriptorImageInfo* texture_image_info,
+                                 const VkDescriptorImageInfo* sampler_image_info, u64 hash,
+                                 VkDescriptorSet descriptor_set);
   bool IssueCopyReadbackResolvePath();
-  bool IssueDrawMemexportReadbackFullPath(u32 total_size);
+  bool EnsureMemexportFullReadbackBuffer(VkDeviceSize required_size);
+  void DestroyMemexportFullReadbackBuffer();
+  void FlushPendingMemexportReadbacks() override;
+  bool IssueDrawMemexportReadbackFullPath(u32 total_size, bool has_pre_snapshot = false,
+                                          VkDeviceSize pre_snapshot_offset = 0);
   bool IssueDrawMemexportReadbackFastPath(u32 total_size);
 
   void SplitPendingBarrier();
@@ -471,6 +533,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     u32 written_size[2] = {0, 0};
     u32 current_index = 0;
     u64 last_used_frame = 0;
+    bool resolve_cpu_copy_valid = false;
   };
   void EvictOldReadbackBuffers(std::unordered_map<u64, ReadbackBuffer>& buffer_map) const;
   struct ResolveDownscaleConstants {
@@ -516,7 +579,8 @@ class VulkanCommandProcessor : public CommandProcessor {
                                     VkDescriptorSetLayout descriptor_set_layout,
                                     const VkDescriptorImageInfo* texture_image_info,
                                     const VkDescriptorImageInfo* sampler_image_info,
-                                    VkWriteDescriptorSet* descriptor_set_writes_out);
+                                    VkWriteDescriptorSet* descriptor_set_writes_out,
+                                    bool track_in_transient_used = true);
 
   bool device_lost_ = false;
 
@@ -529,6 +593,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<VkSemaphore> semaphores_free_;
 
   bool submission_open_ = false;
+  u32 submission_draw_count_ = 0;
+  u32 submission_rp_count_ = 0;
   u64 submission_completed_ = 0;
   /** Kept so the next attempt waits correctly when vkQueueSubmit fails after a bind succeeded. */
   std::vector<VkSemaphore> current_submission_wait_semaphores_;
@@ -553,6 +619,17 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<CommandBuffer> command_buffers_writable_;
   std::deque<std::pair<u64, CommandBuffer>> command_buffers_submitted_;
   DeferredCommandBuffer deferred_command_buffer_;
+
+  std::unique_ptr<rex::platform::Thread> submission_thread_;
+  std::mutex submission_thread_mutex_;
+  std::condition_variable submission_thread_request_cond_;
+  std::condition_variable submission_thread_done_cond_;
+  std::deque<SubmissionJob> submission_thread_jobs_;
+  std::vector<DeferredCommandBuffer::Streams> submission_thread_free_streams_;
+  bool submission_thread_shutdown_ = false;
+  std::atomic<u64> submission_thread_submitted_{0};
+  std::atomic<bool> submission_thread_failed_{false};
+  std::atomic<bool> submission_thread_device_lost_{false};
 
   std::vector<VkSparseMemoryBind> sparse_memory_binds_;
   std::vector<SparseBufferBind> sparse_buffer_binds_;
@@ -580,9 +657,15 @@ class VulkanCommandProcessor : public CommandProcessor {
       pipeline_layouts_;
 
   static constexpr u32 kLinkedTypeDescriptorPoolSetCount = 32768;
-  static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBuffer;
+  static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBuffer[2];
   static const VkDescriptorPoolSize kDescriptorPoolSizeStorageBuffer;
   static const VkDescriptorPoolSize kDescriptorPoolSizeTextures[2];
+  bool use_dynamic_uniform_buffers_ = false;
+  struct CachedConstantsDescriptorSet {
+    std::array<VkBuffer, SPIRVShaderTranslator::kConstantBufferCount> buffers{};
+    VkDescriptorSet set = VK_NULL_HANDLE;
+  };
+  std::vector<CachedConstantsDescriptorSet> cached_constants_descriptor_sets_;
   gpu::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_uniform_buffer_;
   gpu::vulkan::LinkedTypeDescriptorSetAllocator transient_descriptor_allocator_storage_buffer_;
   std::deque<UsedSingleTransientDescriptor> single_transient_descriptors_used_;
@@ -724,6 +807,12 @@ class VulkanCommandProcessor : public CommandProcessor {
   } active_occlusion_query_;
   std::unordered_map<u64, ReadbackBuffer> readback_buffers_;
   std::unordered_map<u64, ReadbackBuffer> memexport_readback_buffers_;
+  VkBuffer memexport_full_readback_buffer_ = VK_NULL_HANDLE;
+  VkDeviceMemory memexport_full_readback_memory_ = VK_NULL_HANDLE;
+  u32 memexport_full_readback_memory_type_ = UINT32_MAX;
+  VkDeviceSize memexport_full_readback_memory_size_ = 0;
+  void* memexport_full_readback_mapping_ = nullptr;
+  VkDeviceSize memexport_full_readback_capacity_ = 0;
 
   /** Binding any pipeline with static state invalidates the dynamic state, even unused values. */
   VkViewport dynamic_viewport_;
@@ -754,10 +843,93 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>> current_samplers_vertex_;
   std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>> current_samplers_pixel_;
 
+  struct CachedTextureDescriptorSetEntry {
+    u64 hash = 0;
+    u64 layout_key = 0;
+    u32 handle_offset = 0;
+    TextureDescriptorSetLayoutKey transient_layout_key = {};
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+  };
+  static constexpr size_t kTextureDescriptorCacheBuckets = 8192;
+  static constexpr size_t kTextureDescriptorCacheMaxEntries = 8192;
+  std::vector<u32> texture_descriptor_cache_heads_;
+  std::vector<u32> texture_descriptor_cache_next_;
+  std::vector<CachedTextureDescriptorSetEntry> texture_descriptor_cache_entries_;
+  std::vector<u64> texture_descriptor_cache_handles_;
+
   /** VK_NULL_HANDLE with dynamic rendering, where in_render_pass_ is still true. */
   VkRenderPass current_render_pass_;
   const VulkanRenderTargetCache::Framebuffer* current_framebuffer_;
   bool in_render_pass_ = false;
+
+  bool hoist_render_pass_ = false;
+  size_t hoist_point_ = 0;
+  u64 hoist_render_pass_serial_ = 0;
+  u64 hoist_memexport_serial_ = 0;
+  bool gpu_drained_ = false;
+  std::vector<u64> hoist_read_pages_;
+  std::vector<u64> hoist_read_pages_serial_;
+
+  struct PerfStats {
+    std::chrono::steady_clock::time_point window_start{};
+    u64 frames = 0;
+    u64 draws = 0;
+    u64 render_passes = 0;
+    u64 rp_draw = 0;
+    u64 rp_transfer = 0;
+    u64 rp_xfer_copy = 0;
+    u64 rp_xfer_clear = 0;
+    u64 deferred_resolve_clears = 0;
+    u64 tex_loads = 0;
+    u64 tex_slices = 0;
+    u64 tex_copy_regions = 0;
+    u64 tex_hoisted = 0;
+    u64 submissions = 0;
+    u64 uploads_hoisted = 0;
+    u64 uploads_inline = 0;
+    u64 upload_bytes = 0;
+    u64 memexport_draws = 0;
+    u64 memexport_bytes = 0;
+    u64 memexport_wait_us = 0;
+    u64 memexport_flushes = 0;
+    u64 memexport_trail_draws = 0;  // draws recorded after the last memexport draw, before flush
+    u64 memexport_pos_draws = 0;    // draws since frame start at flush
+    u64 last_memexport_draw = 0;
+    u64 frame_start_draw = 0;
+    u64 resolve_readbacks = 0;
+    u64 resolve_readback_bytes = 0;
+    u64 resolve_memcpy_us = 0;
+    std::unordered_map<u64, u32> memexport_shapes;
+    std::unordered_map<u64, u32> resolve_shapes;
+    std::unordered_map<u32, std::pair<u64, u64>> vtx;  // TEMP
+    u64 vtx_total = 0;
+  } perf_stats_;
+  void MaybeFlushPerfStats();
+  std::unordered_map<u64, u32> rp_end_callers_;  // TEMP
+  std::unordered_map<u64, std::pair<void*, void*>> rp_end_pairs_;  // TEMP
+
+  // One-shot single-frame X-ray diagnostic for heavy gameplay frames (0=wait, 1=record, 2=done).
+  u32 xray_state_ = 0;
+  u64 xray_frame_transfer_count_ = 0;
+  struct XrayTransferEntry {
+    u32 count = 0;
+    u32 full_overwrite_draws = 0;
+    u32 rect_list_draws = 0;
+    u32 blend_off_draws = 0;
+    u32 no_depth_draws = 0;
+  };
+  struct XrayPendingTransfer {
+    std::string key;
+  };
+  std::vector<XrayPendingTransfer> xray_last_draw_transfers_;
+  std::unordered_map<std::string, XrayTransferEntry> xray_transfers_;
+  struct XrayTexEntry {
+    u32 loads = 0;
+    u32 slices = 0;
+    u32 copies = 0;
+  };
+  std::unordered_map<std::string, XrayTexEntry> xray_textures_;
+  void FlushXrayFrame();
 
   /** Exactly one of the title and external graphics pipelines is bound, the other is null. */
   VkPipeline current_guest_graphics_pipeline_;
@@ -790,6 +962,15 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   SPIRVShaderTranslator::SystemConstants system_constants_;
 
+  struct PendingMemexportReadback {
+    std::vector<draw_state::MemExportRange> ranges;
+    VkDeviceSize pre_offset = 0;
+    VkDeviceSize post_offset = 0;
+    u32 total_size = 0;
+    bool has_pre_snapshot = false;
+  };
+  std::vector<PendingMemexportReadback> pending_memexport_readbacks_;
+  VkDeviceSize pending_memexport_buffer_offset_ = 0;
   std::vector<draw_state::MemExportRange> memexport_ranges_;
 };
 
