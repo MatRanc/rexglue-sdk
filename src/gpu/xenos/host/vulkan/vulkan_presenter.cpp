@@ -276,6 +276,9 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         new_surface_height, GetPaintConnectionVsync(), old_swapchain,
         paint_context_.present_queue_family, new_swapchain_format, paint_context_.swapchain_extent,
         paint_context_.swapchain_is_fifo, surface_unusable);
+    paint_context_.refresh_ns = 0;
+    paint_context_.present_id = 0;
+    paint_context_.anchor_id = 0;
     if (old_swapchain != VK_NULL_HANDLE) {
       dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
     }
@@ -360,6 +363,9 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         new_surface_height, GetPaintConnectionVsync(), VK_NULL_HANDLE,
         paint_context_.present_queue_family, new_swapchain_format, paint_context_.swapchain_extent,
         paint_context_.swapchain_is_fifo, surface_unusable);
+    paint_context_.refresh_ns = 0;
+    paint_context_.present_id = 0;
+    paint_context_.anchor_id = 0;
     if (paint_context_.swapchain == VK_NULL_HANDLE) {
       ifn.vkDestroySurfaceKHR(instance, paint_context_.vulkan_surface, nullptr);
       paint_context_.vulkan_surface = VK_NULL_HANDLE;
@@ -1366,6 +1372,69 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
   present_info.pSwapchains = &paint_context_.swapchain;
   present_info.pImageIndices = &swapchain_image_index;
   present_info.pResults = nullptr;
+  // Frame pacing: ask for exactly present_interval refreshes after the last frame that reached
+  // the display, so a capped guest shows every frame for the same time (a timer cap alone lands
+  // frames on either side of a refresh and judders).
+  VkPresentTimeGOOGLE present_time = {};
+  VkPresentTimesInfoGOOGLE present_times = {};
+  present_times.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+  const u32 fps_cap = guest_fps_cap_.load(std::memory_order_relaxed);
+  // With pace_capped_frames off, frames still get IDs (no desired time) for the [pacing] log.
+  const bool pace = settings_.pace_capped_frames.Get();
+  if (fps_cap && paint_context_.swapchain_is_fifo &&
+      vulkan_device_->GetExtensions().ext_GOOGLE_display_timing) {
+    PaintContext& pc = paint_context_;
+    if (!pc.refresh_ns) {
+      VkRefreshCycleDurationGOOGLE cycle = {};
+      if (dfn.vkGetRefreshCycleDurationGOOGLE(vulkan_device_->GetDevice(), pc.swapchain, &cycle) ==
+          VK_SUCCESS) {
+        pc.refresh_ns = cycle.refreshDuration;
+      }
+    }
+    // Refreshes per guest frame: 2 for 30 fps on 60 Hz, 4 on 120 Hz.
+    const u32 present_interval =
+        pc.refresh_ns ? std::max<u32>(1, u32(std::llround(1e9 / double(fps_cap) /
+                                                           double(pc.refresh_ns))))
+                      : 1;
+    present_time.presentID = ++pc.present_id;
+    u32 timing_count = 0;
+    dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->GetDevice(), pc.swapchain, &timing_count,
+                                          nullptr);
+    if (timing_count) {
+      std::vector<VkPastPresentationTimingGOOGLE> timings(timing_count);
+      dfn.vkGetPastPresentationTimingGOOGLE(vulkan_device_->GetDevice(), pc.swapchain, &timing_count,
+                                            timings.data());
+      for (u32 i = 0; i < timing_count; ++i) {  // each timing is reported once: keep the newest
+        if (timings[i].actualPresentTime && timings[i].presentID > pc.anchor_id) {
+          // [pacing] log: how many refreshes each frame stayed on screen, every 300 frames.
+          if (pc.anchor_id && pc.refresh_ns) {
+            const u64 held = (timings[i].actualPresentTime - pc.anchor_ns + pc.refresh_ns / 2) /
+                             pc.refresh_ns / (timings[i].presentID - pc.anchor_id);
+            ++pc.held_histogram[std::min<u64>(held, 4)];
+            if (++pc.held_frames == 300) {
+              REXUI_INFO("[pacing] refreshes per frame (target {}{}): 0:{} 1:{} 2:{} 3:{} 4+:{}",
+                         present_interval, pace ? "" : ", pacing off", pc.held_histogram[0], pc.held_histogram[1],
+                         pc.held_histogram[2], pc.held_histogram[3], pc.held_histogram[4]);
+              pc.held_frames = 0;
+              pc.held_histogram = {};
+            }
+          }
+          pc.anchor_id = timings[i].presentID;
+          pc.anchor_ns = timings[i].actualPresentTime;
+        }
+      }
+    }
+    if (pace && pc.anchor_id && pc.refresh_ns) {
+      // Half a refresh early: the display takes the first refresh at or after this time.
+      present_time.desiredPresentTime =
+          pc.anchor_ns + u64(present_time.presentID - pc.anchor_id) * present_interval *
+                             pc.refresh_ns -
+          pc.refresh_ns / 2;
+    }
+    present_times.swapchainCount = 1;
+    present_times.pTimes = &present_time;
+    present_info.pNext = &present_times;
+  }
   VkResult present_result;
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =

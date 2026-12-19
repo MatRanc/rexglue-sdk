@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -65,6 +66,9 @@ class VulkanPresenter final : public Presenter {
   struct Key {};
 
  public:
+  /** Frame pacing input, see gpu.vulkan.pace_capped_frames (0 = guest not capped). */
+  void SetGuestFpsCap(u32 fps) { guest_fps_cap_.store(fps, std::memory_order_relaxed); }
+
   explicit VulkanPresenter(Key, HostGPULossCallback host_gpu_loss_callback,
                            const XenosGraphicsDriverBase& driver, const VulkanSettings& settings,
                            const VulkanDevice* vulkan_device, const UISamplerSet* ui_samplers)
@@ -404,6 +408,13 @@ class VulkanPresenter final : public Presenter {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D swapchain_extent = {};
     bool swapchain_is_fifo = false;
+    // gpu.vulkan.present_interval pacing (VK_GOOGLE_display_timing), reset with the swapchain.
+    u64 refresh_ns = 0;
+    u32 present_id = 0;
+    u32 anchor_id = 0;  // newest present with a known display time
+    u64 anchor_ns = 0;
+    std::array<u32, 5> held_histogram{};
+    u32 held_frames = 0;
     std::vector<VkImage> swapchain_images;
     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
   };
@@ -413,6 +424,7 @@ class VulkanPresenter final : public Presenter {
   [[nodiscard]] VkPipeline CreateGuestOutputPaintPipeline(GuestOutputPaintEffect effect,
                                                           VkRenderPass render_pass);
 
+  std::atomic<u32> guest_fps_cap_{0};  // gpu.xenos.guest_fps_limit, from the command processor
   const VulkanSettings& settings_;
   const VulkanDevice* vulkan_device_;
   const UISamplerSet* ui_samplers_;

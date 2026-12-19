@@ -194,6 +194,7 @@ class VulkanDevice : public rex::NonCopyable {
    */
   struct Extensions {
     bool ext_KHR_swapchain = false;
+    bool ext_GOOGLE_display_timing = false;
     bool ext_1_1_KHR_dedicated_allocation = false;
     bool ext_EXT_shader_stencil_export = false;
     bool ext_1_1_KHR_get_memory_requirements2 = false;
@@ -228,6 +229,7 @@ class VulkanDevice : public rex::NonCopyable {
 #define REX_VK_FUNCTION_PROMOTED(extension_name, core_name) PFN_##core_name core_name = nullptr;
 #include "gpu/xenos/host/vulkan/functions/device_1_0.inc"
 #include "gpu/xenos/host/vulkan/functions/device_khr_swapchain.inc"
+#include "gpu/xenos/host/vulkan/functions/device_google_display_timing.inc"
 #include "gpu/xenos/host/vulkan/functions/device_1_1_khr_get_memory_requirements2.inc"
 #include "gpu/xenos/host/vulkan/functions/device_1_1_khr_bind_memory2.inc"
 #include "gpu/xenos/host/vulkan/functions/device_1_3_khr_maintenance4.inc"

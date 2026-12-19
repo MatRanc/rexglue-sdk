@@ -111,6 +111,10 @@ class VulkanSettings : public SettingOwner {
               "Log GPU frame, render-pass, memexport, and resolve readback stats every 5 seconds "
               "(diagnostic)");
   REX_SETTING(bool, render_pass_clear, true, "Clear render pass during presentation");
+  REX_SETTING(bool, pace_capped_frames, true,
+              "With vsync and gpu.xenos.guest_fps_limit, show every frame for the same number of "
+              "display refreshes (2 at 30 fps on 60 Hz) instead of whenever it is ready, which "
+              "judders. Needs VK_GOOGLE_display_timing");
   REX_SETTING(bool, allow_present_mode_immediate, true, "Allow immediate present mode (no vsync)");
   REX_SETTING(bool, allow_present_mode_mailbox, true,
               "Allow mailbox present mode (triple buffering)");

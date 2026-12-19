@@ -12,6 +12,8 @@
 
 #include <string>
 
+#include <vector>
+
 #include <rex/module.h>
 #include <rex/platform.h>
 #include <rex/setting.h>
@@ -24,6 +26,7 @@ struct FrameStats {
   f64 frame_time_ms = 0.0; /**< Average time between title frames over the last second. */
   f64 fps = 0.0;
   u64 frame_count = 0; /**< Title frames since launch. */
+  std::vector<f32> recent_ms; /**< Times between the last title frames (up to 300), oldest first. */
 };
 
 class REX_GPU_API GraphicsSettings final : public SettingOwner {

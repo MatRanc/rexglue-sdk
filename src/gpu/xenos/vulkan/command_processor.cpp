@@ -2299,6 +2299,10 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
   if (!graphics_system_)
     return;
   gpu::Presenter* presenter = graphics_system_->GetHostPresenter();
+  if (presenter) {
+    static_cast<gpu::vulkan::VulkanPresenter*>(presenter)->SetGuestFpsCap(
+        u32(std::max(GetXenosSettings().guest_fps_limit.Get(), 0)));
+  }
   if (!presenter) {
     REXGPU_ERROR("XELOG_GPU PRESENT: NO PRESENTER");
     return;

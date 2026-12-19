@@ -3,6 +3,8 @@
 #include <rex/version.h>
 #include <imgui.h>
 
+#include <algorithm>
+
 #include <rex/ui/style.h>
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
 #include <rex/platform/perf.h>
@@ -32,7 +34,7 @@ bool DebugOverlayDialog::Draw(ImGuiIO& io) {
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   ImGui::SetNextWindowSize(ImVec2(280, 280), ImGuiCond_FirstUseEver);
 #else
-  ImGui::SetNextWindowSize(ImVec2(220, 60), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize(ImVec2(320, 150), ImGuiCond_FirstUseEver);
 #endif
   ImGui::SetNextWindowBgAlpha(context_.base.ui.GetStyle().metrics.window_alpha.hud);
   if (ImGui::Begin("Debug##overlay", nullptr, ImGuiWindowFlags_NoCollapse)) {
@@ -40,6 +42,32 @@ bool DebugOverlayDialog::Draw(ImGuiIO& io) {
       auto stats = provider();
       if (stats.frame_count > 0) {
         ImGui::Text("Guest: %.1f FPS (%.2f ms)", stats.fps, stats.frame_time_ms);
+      }
+      // Per-frame times of the last ~300 title frames: spikes are hitches, a line jumping
+      // between levels is uneven pacing. Guides at 16.7 / 33.3 / 50 ms.
+      if (const auto& ms = stats.recent_ms; !ms.empty()) {
+        constexpr f32 kScaleMs = 66.7f;
+        f32 worst = 0.0f;
+        int hitches = 0;
+        const size_t last_second = ms.size() > size_t(stats.fps) ? ms.size() - size_t(stats.fps) : 0;
+        f32 worst_1s = 0.0f;
+        for (size_t i = 0; i < ms.size(); ++i) {
+          worst = std::max(worst, ms[i]);
+          hitches += ms[i] > 40.0f;
+          if (i >= last_second) worst_1s = std::max(worst_1s, ms[i]);
+        }
+        ImGui::Text("worst %.1f ms (1 s), %.1f ms (%zu f), >40 ms: %d", worst_1s, worst, ms.size(),
+                    hitches);
+        const ImVec2 size(300, 80);
+        ImGui::PlotLines("##frametimes", ms.data(), int(ms.size()), 0, nullptr, 0.0f, kScaleMs,
+                         size);
+        const ImVec2 lo = ImGui::GetItemRectMin();
+        const ImVec2 hi = ImGui::GetItemRectMax();
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        for (const f32 guide : {16.7f, 33.3f, 50.0f}) {
+          const f32 y = hi.y - (hi.y - lo.y) * guide / kScaleMs;
+          draw->AddLine(ImVec2(lo.x, y), ImVec2(hi.x, y), IM_COL32(255, 255, 255, 50));
+        }
       }
     }
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS

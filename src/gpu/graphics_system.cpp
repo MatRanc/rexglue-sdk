@@ -69,6 +69,12 @@ rex::gpu::FrameStats GraphicsSystem::GetFrameStats() const {
     ++recent;
   }
   stats.fps = static_cast<f64>(recent);
+  stats.recent_ms.reserve(state_->frame_times.size());
+  for (size_t i = 1; i < state_->frame_times.size(); ++i) {
+    stats.recent_ms.push_back(
+        std::chrono::duration<f32, std::milli>(state_->frame_times[i] - state_->frame_times[i - 1])
+            .count());
+  }
   if (recent > 1) {
     stats.frame_time_ms =
         std::chrono::duration<f64, std::milli>(last - first).count() / static_cast<f64>(recent - 1);
@@ -81,7 +87,8 @@ void GraphicsSystem::State::CountFrame() {
   std::lock_guard lock(stats_mutex);
   ++frame_count;
   frame_times.push_back(now);
-  while (!frame_times.empty() && now - frame_times.front() > kStatsWindow) {
+  // Keeps the last 301 frames for the overlay graph; fps uses only the last kStatsWindow.
+  while (frame_times.size() > 301) {
     frame_times.pop_front();
   }
 }

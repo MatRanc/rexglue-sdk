@@ -151,6 +151,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   if (with_swapchain) {
     REX_VK_STRUCT_EXTENSION(KHR_swapchain)
+    REX_VK_STRUCT_EXTENSION(GOOGLE_display_timing)
   }
 
   bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;
@@ -728,6 +729,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
   if (device->extensions_.ext_KHR_swapchain) {
 #include "gpu/xenos/host/vulkan/functions/device_khr_swapchain.inc"
+  }
+  if (device->extensions_.ext_GOOGLE_display_timing) {
+#include "gpu/xenos/host/vulkan/functions/device_google_display_timing.inc"
   }
 #undef REX_VK_FUNCTION_PROMOTED
 
