@@ -111,6 +111,10 @@ class VulkanSettings : public SettingOwner {
               "Log GPU frame, render-pass, memexport, and resolve readback stats every 5 seconds "
               "(diagnostic)");
   REX_SETTING(bool, render_pass_clear, true, "Clear render pass during presentation");
+  REX_SETTING(bool, low_latency_present, false,
+              "Ask for 2 swapchain images instead of 3: one less frame queued for the display "
+              "(less input lag with vsync), at the risk of more missed refreshes",
+              kRestart);
   REX_SETTING(bool, pace_capped_frames, true,
               "With vsync and gpu.xenos.guest_fps_limit, show every frame for the same number of "
               "display refreshes (2 at 30 fps on 60 Hz) instead of whenever it is ready, which "
