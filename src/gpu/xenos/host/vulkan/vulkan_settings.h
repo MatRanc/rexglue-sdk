@@ -115,6 +115,12 @@ class VulkanSettings : public SettingOwner {
               "With an FXAA swap effect, mix this percent of the previous output into each frame "
               "(cheap temporal smoothing: less shimmer and one-frame flashes, some ghosting)",
               Range{0, 90});
+  REX_SETTING(i32, frame_soften_percent, 0,
+              "With an FXAA swap effect, mix this percent of a 3x3 blur into each frame "
+              "(softer image, less aliasing and texture shimmer)",
+              Range{0, 100});
+  REX_SETTING(i32, film_grain_percent, 0,
+              "With an FXAA swap effect, add animated film grain (hides banding)", Range{0, 100});
   REX_SETTING(bool, low_latency_present, false,
               "Ask for 2 swapchain images instead of 3: one less frame queued for the display "
               "(less input lag with vsync), at the risk of more missed refreshes",

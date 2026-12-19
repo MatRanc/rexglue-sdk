@@ -463,6 +463,9 @@ class VulkanCommandProcessor : public CommandProcessor {
     u32 size[2];
     f32 size_inv[2];
     f32 blend;  // Weight of the previous output (frame_blend_percent / 100).
+    f32 soft;   // frame_soften_percent / 100.
+    f32 grain;  // film_grain_percent / 100.
+    u32 frame;  // Animates the grain.
   };
 
   /** Framebuffer for the current guest output image, with usage tracking. */
@@ -774,6 +777,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkDeviceMemory swap_fxaa_history_image_memory_ = VK_NULL_HANDLE;
   VkImageView swap_fxaa_history_image_view_ = VK_NULL_HANDLE;
   bool swap_fxaa_history_valid_ = false;
+  u32 swap_fxaa_frame_ = 0;
   u32 swap_fxaa_source_image_width_ = 0;
   u32 swap_fxaa_source_image_height_ = 0;
   u64 swap_fxaa_source_image_submission_ = 0;

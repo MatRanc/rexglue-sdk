@@ -183,6 +183,9 @@ layout(push_constant) uniform XeFXAAConstants {
   uvec2 xe_fxaa_size;
   vec2 xe_fxaa_size_inv;
   float xe_fxaa_blend;
+  float xe_fxaa_soft;
+  float xe_fxaa_grain;
+  uint xe_fxaa_frame;
 };
 
 layout(set = 0, binding = 0) uniform sampler2D xe_fxaa_source;
@@ -245,10 +248,25 @@ void main() {
     result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
   }
 
+  if (xe_fxaa_soft > 0.0) {
+    // 4 bilinear taps on the diagonals = 3x3 tent blur.
+    vec3 soft = 0.25 * (textureLod(xe_fxaa_source, uv + 0.5 * vec2(-texel.x, -texel.y), 0.0).rgb +
+                        textureLod(xe_fxaa_source, uv + 0.5 * vec2( texel.x, -texel.y), 0.0).rgb +
+                        textureLod(xe_fxaa_source, uv + 0.5 * vec2(-texel.x,  texel.y), 0.0).rgb +
+                        textureLod(xe_fxaa_source, uv + 0.5 * vec2( texel.x,  texel.y), 0.0).rgb);
+    result = mix(result, soft, xe_fxaa_soft);
+  }
   if (xe_fxaa_blend > 0.0) {
     result = mix(result, imageLoad(xe_fxaa_history, ivec2(pixel)).rgb, xe_fxaa_blend);
   }
   imageStore(xe_fxaa_history, ivec2(pixel), vec4(result, 1.0));
+  if (xe_fxaa_grain > 0.0) {
+    // Per-pixel, per-frame hash noise, stronger in midtones; not kept in the history.
+    uvec3 h = uvec3(pixel, xe_fxaa_frame) * uvec3(1597334677u, 3812015801u, 2798796415u);
+    float n = float((h.x ^ h.y ^ h.z) * 1597334677u) * (1.0 / 4294967296.0) - 0.5;
+    float l = dot(result, kLumaWeights);
+    result = clamp(result + n * xe_fxaa_grain * 0.12 * (0.4 + 2.4 * l * (1.0 - l)), 0.0, 1.0);
+  }
   imageStore(xe_fxaa_dest, ivec2(pixel), vec4(result, 1.0));
 }
 )"
@@ -259,6 +277,9 @@ layout(push_constant) uniform XeFXAAConstants {
   uvec2 xe_fxaa_size;
   vec2 xe_fxaa_size_inv;
   float xe_fxaa_blend;
+  float xe_fxaa_soft;
+  float xe_fxaa_grain;
+  uint xe_fxaa_frame;
 };
 
 layout(set = 0, binding = 0) uniform sampler2D xe_fxaa_source;
@@ -321,10 +342,25 @@ void main() {
     result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
   }
 
+  if (xe_fxaa_soft > 0.0) {
+    // 4 bilinear taps on the diagonals = 3x3 tent blur.
+    vec3 soft = 0.25 * (textureLod(xe_fxaa_source, uv + 0.5 * vec2(-texel.x, -texel.y), 0.0).rgb +
+                        textureLod(xe_fxaa_source, uv + 0.5 * vec2( texel.x, -texel.y), 0.0).rgb +
+                        textureLod(xe_fxaa_source, uv + 0.5 * vec2(-texel.x,  texel.y), 0.0).rgb +
+                        textureLod(xe_fxaa_source, uv + 0.5 * vec2( texel.x,  texel.y), 0.0).rgb);
+    result = mix(result, soft, xe_fxaa_soft);
+  }
   if (xe_fxaa_blend > 0.0) {
     result = mix(result, imageLoad(xe_fxaa_history, ivec2(pixel)).rgb, xe_fxaa_blend);
   }
   imageStore(xe_fxaa_history, ivec2(pixel), vec4(result, 1.0));
+  if (xe_fxaa_grain > 0.0) {
+    // Per-pixel, per-frame hash noise, stronger in midtones; not kept in the history.
+    uvec3 h = uvec3(pixel, xe_fxaa_frame) * uvec3(1597334677u, 3812015801u, 2798796415u);
+    float n = float((h.x ^ h.y ^ h.z) * 1597334677u) * (1.0 / 4294967296.0) - 0.5;
+    float l = dot(result, kLumaWeights);
+    result = clamp(result + n * xe_fxaa_grain * 0.12 * (0.4 + 2.4 * l * (1.0 - l)), 0.0, 1.0);
+  }
   imageStore(xe_fxaa_dest, ivec2(pixel), vec4(result, 1.0));
 }
 )";
@@ -2796,7 +2832,10 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                 {guest_output_width, guest_output_height},
                 {1.0f / static_cast<f32>(guest_output_width),
                  1.0f / static_cast<f32>(guest_output_height)},
-                swap_fxaa_blend};
+                swap_fxaa_blend,
+                f32(GetVulkanSettings().frame_soften_percent.Get()) * 0.01f,
+                f32(GetVulkanSettings().film_grain_percent.Get()) * 0.01f,
+                swap_fxaa_frame_++};
             deferred_command_buffer_.CmdVkPushConstants(
                 swap_fxaa_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                 sizeof(swap_fxaa_constants), &swap_fxaa_constants);
