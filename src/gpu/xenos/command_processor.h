@@ -385,6 +385,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   std::vector<u32> me_bin_;
 
   u32 counter_ = 0;
+  u64 fps_limit_next_swap_ = 0;  // gpu.xenos.guest_fps_limit cadence (host ticks)
 
   u32 primary_buffer_ptr_ = 0;
   u32 primary_buffer_size_ = 0;

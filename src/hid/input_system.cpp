@@ -1,6 +1,11 @@
 #include "hid/input_system.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
 #include <cmath>
 
 #include <rex/chrono.h>
@@ -81,6 +86,7 @@ struct InputSystem::State {
   std::atomic<i32> ui_blocks{0};
 
   std::atomic<bool> focused{true};
+  std::jthread auto_input;  // MW_AUTOINPUT test driver, see StartAutoInput
   std::atomic<bool> captured{true};
   std::array<std::atomic<u64>, 4> keys{};
   std::atomic<u32> buttons{0};
@@ -345,7 +351,71 @@ void InputSystem::UnregisterBindings() {
   state_->bindings.Unregister();
 }
 
+// Test driver (MW_AUTOINPUT=1): /tmp/mw_keys holds the keys to keep pressed, separated by spaces
+// (a letter or digit, space, return, escape, up, down, left, right, or 0xNN), read every 20 ms.
+// Key changes go through OnInputEvent like real ones and the window counts as focused, so scripts
+// need neither Accessibility permission nor window focus (focus and capture are forced on).
+static VirtualKey ParseAutoKey(const std::string& name) {
+  if (name.size() == 1 && std::isalnum(static_cast<unsigned char>(name[0]))) {
+    return static_cast<VirtualKey>(std::toupper(static_cast<unsigned char>(name[0])));
+  }
+  if (name == "space") return VirtualKey::kSpace;
+  if (name == "return" || name == "enter") return VirtualKey::kReturn;
+  if (name == "escape") return VirtualKey::kEscape;
+  if (name == "up") return VirtualKey::kUp;
+  if (name == "down") return VirtualKey::kDown;
+  if (name == "left") return VirtualKey::kLeft;
+  if (name == "right") return VirtualKey::kRight;
+  if (name.starts_with("0x")) return static_cast<VirtualKey>(std::strtoul(name.c_str(), nullptr, 16));
+  return VirtualKey::kNone;
+}
+
+void InputSystem::StartAutoInput() {
+  const char* env = std::getenv("MW_AUTOINPUT");
+  if (!env || env[0] != '1' || state_->auto_input.joinable()) {
+    return;
+  }
+  REXHID_WARN("MW_AUTOINPUT: reading held keys from /tmp/mw_keys");
+  state_->auto_input = std::jthread([this](std::stop_token stop) {
+    std::array<bool, 256> held{};
+    while (!stop.stop_requested()) {
+      std::array<bool, 256> want{};
+      if (std::FILE* f = std::fopen("/tmp/mw_keys", "r")) {
+        char word[32];
+        while (std::fscanf(f, "%31s", word) == 1) {
+          const auto index = static_cast<u16>(ParseAutoKey(word));
+          if (index > 0 && index < 256) want[index] = true;
+        }
+        std::fclose(f);
+      }
+      if (!state_->focused.load(std::memory_order_relaxed)) {
+        held = {};  // focus loss cleared the keys: press the wanted ones again
+      }
+      if (std::ranges::find(want, true) != want.end()) {
+        // An unfocused window (screen locked, another app in front) also drops capture, which
+        // zeroes the keyboard pad: hold it while keys are wanted.
+        state_->captured.store(true, std::memory_order_relaxed);
+      }
+      bool changed = false;
+      for (u16 i = 1; i < 256; ++i) {
+        if (want[i] == held[i]) continue;
+        if (!changed) {
+          InputEvent focus{.type = InputEvent::Type::kFocusGained};
+          OnInputEvent(focus);
+          changed = true;
+        }
+        InputEvent e{.type = want[i] ? InputEvent::Type::kKeyDown : InputEvent::Type::kKeyUp};
+        e.key = static_cast<VirtualKey>(i);
+        OnInputEvent(e);
+        held[i] = want[i];
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
+}
+
 Result<void> InputSystem::Start(std::span<rex::hid::IInputDriver* const> selected) {
+  StartAutoInput();
   State& state = *state_;
   state.keyboard_mouse->RefreshBinds();
   std::lock_guard lock(state.mutex);

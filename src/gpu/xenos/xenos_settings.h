@@ -79,6 +79,11 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, readback_memexport_fast, true,
               "Use fast double buffered memexport readback when possible, with automatic fallback "
               "to full synchronous readback");
+  REX_SETTING(i32, guest_fps_limit, 0,
+              "Cap the guest frame rate (0 = off). After each swap the command processor waits "
+              "until 1/limit s has passed, so the whole game runs at that rate; even pacing and "
+              "less heat at 30",
+              Range{0, 240});
   REX_SETTING(bool, fast_pixel_math, false,
               "In pixel shaders that write neither depth nor memory, apply the Direct3D 9 multiply "
               "rule (0 * anything = 0) only to products that come out NaN, so multiply-adds can "

@@ -30,6 +30,9 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(u32, readback_resolve_max_bytes, 0,
               "Skip CPU readback for resolves larger than this many bytes (0 = no limit). Lets "
               "titles keep small lighting/exposure readbacks while skipping full-screen scene RTs");
+  REX_SETTING(u32, readback_resolve_min_bytes, 0,
+              "Skip CPU readback for resolves smaller than this many bytes (0 = no limit). With "
+              "the max, narrows readback to the resolve sizes a title's CPU actually reads");
   REX_SETTING(bool, store_pipeline_cache, true,
               "Persist Vulkan driver pipeline cache (.vkpc) under app.cache_root to speed up "
               "subsequent launches and reduce compilation stutters",

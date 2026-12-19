@@ -9,6 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
+#include <thread>
 #include <bit>
 #include <algorithm>
 #include <chrono>
@@ -925,6 +927,27 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   reader->AdvanceRead((count - 4) * sizeof(u32));
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+
+  // gpu.xenos.guest_fps_limit (ported from ElGuslml/rexglue-sdk 5c8a347a): hold the command
+  // processor after a swap until 1/limit s has passed since the last one. The game's render thread
+  // then waits on the ring buffer, so the whole game runs at that rate.
+  if (i32 fps_limit = GetXenosSettings().guest_fps_limit.Get(); fps_limit > 0) {
+    const u64 frequency = rex::Clock::GetHostTickFrequency();
+    const u64 interval = frequency / u64(fps_limit);
+    u64 now = rex::Clock::GetHostTickCount();
+    if (fps_limit_next_swap_ && now < fps_limit_next_swap_) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds((fps_limit_next_swap_ - now) * 1000000 / frequency));
+      now = rex::Clock::GetHostTickCount();
+    }
+    // Keep the cadence unless this frame came more than an interval late.
+    fps_limit_next_swap_ = (fps_limit_next_swap_ && now < fps_limit_next_swap_ + interval)
+                               ? fps_limit_next_swap_ + interval
+                               : now + interval;
+  } else {
+    fps_limit_next_swap_ = 0;
+  }
+
   if (graphics_system_) {
     graphics_system_->NotifySwap();
   }

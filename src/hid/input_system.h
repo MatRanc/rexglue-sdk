@@ -80,6 +80,7 @@ class InputSystem final : public rex::hid::IInputSystem {
    * @param selected The initialized drivers in priority order.
    * @return Success, or the reason the system cannot start.
    */
+  void StartAutoInput();
   [[nodiscard]] Result<void> Start(std::span<rex::hid::IInputDriver* const> selected);
 
   /** Stops merging and forgets the drivers. */

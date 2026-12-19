@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <iterator>
 #include <mutex>
@@ -2985,6 +2986,18 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                 std::remove(MwDiagPath("mw_shot.ppm").c_str());
                 std::rename(MwDiagPath("mw_shot.ppm.tmp").c_str(),
                             MwDiagPath("mw_shot.ppm").c_str());
+                // F12 (ui_system) names a destination in mw_shot_dest.
+                if (std::FILE* dest = MwDiagOpen("mw_shot_dest", "r")) {
+                  char dest_path[1024] = {};
+                  const bool got = std::fgets(dest_path, sizeof(dest_path), dest) && dest_path[0];
+                  std::fclose(dest);
+                  std::remove(MwDiagPath("mw_shot_dest").c_str());
+                  if (got) {
+                    std::error_code ec;
+                    std::filesystem::copy_file(MwDiagPath("mw_shot.ppm"), dest_path,
+                                               std::filesystem::copy_options::overwrite_existing, ec);
+                  }
+                }
               } else if (!shot_remaining) {
                 if (std::FILE* done = MwDiagOpen("mw_seq_done", "wb")) {
                   std::fclose(done);
@@ -5097,6 +5110,9 @@ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
   }
   const u32 readback_max_bytes = GetVulkanSettings().readback_resolve_max_bytes.Get();
   if (readback_max_bytes && written_length > readback_max_bytes) {
+    return true;
+  }
+  if (written_length < GetVulkanSettings().readback_resolve_min_bytes.Get()) {
     return true;
   }
 

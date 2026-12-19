@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
 #include <format>
 
 #include <rex/apu/audio_system.h>
@@ -307,6 +310,33 @@ void UISystem::State::OpenWindow() {
   if (auto added = overlays->Add(kStandardOverlayEntries); !added) {
     REXUI_WARN("{}", added.error().message);
   }
+  // F12: save the next presented frame to {app.root}/shots (the Vulkan IssueSwap hook writes
+  // mw_shot.ppm in the temp dir and copies it to the path in mw_shot_dest), plus a log marker to find the moment later.
+  // Same folder as MwDiagPath (vulkan/deferred_command_buffer.h).
+  static const auto MwShotFile = [](const char* name) {
+#ifdef _WIN32
+    const char* tmp = std::getenv("TEMP");
+    return std::string(tmp ? tmp : ".") + "\\" + name;
+#else
+    return std::string("/tmp/") + name;
+#endif
+  };
+  binds.Register("screenshot", KeyChord{VirtualKey::kF12}, "Save a screenshot to shots/", [] {
+    std::error_code ec;
+    const auto dir = std::filesystem::path(REX_PATHS().config_file.Get()).parent_path() / "shots";
+    std::filesystem::create_directories(dir, ec);
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    const auto file = dir / std::format("shot_{:%Y%m%d_%H%M%S}.ppm", now);
+    if (std::FILE* f = std::fopen(MwShotFile("mw_shot_dest").c_str(), "w")) {
+      std::fputs(file.string().c_str(), f);
+      std::fclose(f);
+    }
+    if (std::FILE* f = std::fopen(MwShotFile("mw_shot").c_str(), "w")) {
+      std::fputs("1", f);
+      std::fclose(f);
+    }
+    REXUI_INFO("[screenshot] F12 -> {}", file.string());
+  });
   WatchWindowSettings();
   if (input) {
     pointer_guard =
