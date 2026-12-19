@@ -101,7 +101,7 @@ if (WIN32)
             threading_win.cpp
             utf8_win.cpp
   )
-  target_compile_definitions(rexbase PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_definitions(rexbase PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 elseif (UNIX)
   # Linux and macOS share the POSIX sources.
   target_sources(

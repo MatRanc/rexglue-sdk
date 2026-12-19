@@ -42,4 +42,21 @@ struct KernelHooks {
  */
 REX_PPC_API void SetKernelHooks(const KernelHooks* hooks);
 
+/**
+ * When enabled, an indirect call to guest address 0 (a null function pointer) logs a warning and
+ * returns 0 in r3 instead of aborting the process. Off by default; a title opts in when a known
+ * race leaves a completion callback null and skipping it is the safe outcome.
+ */
+REX_PPC_API void SetNullCallIsNoop(bool enabled);
+
+/**
+ * Guest "interrupts off" critical sections (mtmsrd r13,1 ... mtmsrd rX,1). Titles wrap their
+ * lwarx/stwcx. sequences in these; stwcx. is emulated as a compare-and-swap on the value, so
+ * without real mutual exclusion a pop/push can succeed on a recycled value (ABA) and corrupt
+ * lock-free lists. Enter takes one process-wide spinlock (re-entrant per thread); Leave drops it
+ * once the restored MSR has EE (0x8000) set again. REX_GUEST_GLOBAL_LOCK=0 disables it.
+ */
+REX_PPC_API void GuestGlobalLockEnter();
+REX_PPC_API void GuestGlobalLockLeave(u32 msr);
+
 }  // namespace rex::ppc

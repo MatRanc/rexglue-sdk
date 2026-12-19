@@ -1,6 +1,10 @@
+#if !defined(_WIN32)
 #include <execinfo.h>
+#endif
+#if !defined(_WIN32)
 #include <dlfcn.h>
 #include <cxxabi.h>
+#endif
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2904,9 +2908,9 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
         // TEMP diagnostic: `touch /tmp/mw_shot` -> next frame written to /tmp/mw_shot.ppm.
         VkBuffer shot_buffer = VK_NULL_HANDLE;
         VkDeviceMemory shot_memory = VK_NULL_HANDLE;
-        if (std::FILE* shot_req = std::fopen("/tmp/mw_shot", "r")) {
+        if (std::FILE* shot_req = MwDiagOpen("mw_shot", "r")) {
           std::fclose(shot_req);
-          std::remove("/tmp/mw_shot");
+          std::remove(MwDiagPath("mw_shot").c_str());
           if (gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
                   vulkan_device, VkDeviceSize(guest_output_width) * guest_output_height * 4,
                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, gpu::vulkan::objects::MemoryPurpose::kReadback,
@@ -2946,7 +2950,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
             VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, shot_memory,
                                       0, VK_WHOLE_SIZE};
             dfn.vkInvalidateMappedMemoryRanges(device, 1, &mr);
-            if (std::FILE* f = std::fopen("/tmp/mw_shot.ppm.tmp", "wb")) {
+            if (std::FILE* f = MwDiagOpen("mw_shot.ppm.tmp", "wb")) {
               std::fprintf(f, "P6\n%u %u\n255\n", guest_output_width, guest_output_height);
               const u32* px = static_cast<const u32*>(mapping);
               std::vector<u8> row(size_t(guest_output_width) * 3);
@@ -2960,7 +2964,8 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                 std::fwrite(row.data(), 1, row.size(), f);
               }
               std::fclose(f);
-              std::rename("/tmp/mw_shot.ppm.tmp", "/tmp/mw_shot.ppm");
+              std::remove(MwDiagPath("mw_shot.ppm").c_str());
+              std::rename(MwDiagPath("mw_shot.ppm.tmp").c_str(), MwDiagPath("mw_shot.ppm").c_str());
             }
             dfn.vkUnmapMemory(device, shot_memory);
           }
@@ -3330,7 +3335,11 @@ void VulkanCommandProcessor::EndRenderPass() {
   }
   if (MwSkip('B')) {  // TEMP: who ends render passes (echo B > /tmp/mw_skip)
     void* bt[4];
+#if defined(_WIN32)
+    int n = int(CaptureStackBackTrace(0, 4, bt, nullptr));
+#else
     int n = backtrace(bt, 4);
+#endif
     u64 key = n > 2 ? reinterpret_cast<u64>(bt[2]) : 0;
     ++rp_end_callers_[key * 31 + (n > 3 ? reinterpret_cast<u64>(bt[3]) : 0)];
     rp_end_pairs_[key * 31 + (n > 3 ? reinterpret_cast<u64>(bt[3]) : 0)] = {
@@ -3565,6 +3574,9 @@ void VulkanCommandProcessor::MaybeFlushPerfStats() {
     for (auto& [k, cnt] : rp_end_callers_) v.push_back({cnt, k});
     std::sort(v.rbegin(), v.rend());
     auto sym = [](void* a) -> std::string {
+#if defined(_WIN32)
+      return std::format("{}", a);
+#else
       Dl_info i;
       if (!a || !dladdr(a, &i) || !i.dli_sname) return std::format("{}", a);
       int st = 0;
@@ -3573,6 +3585,7 @@ void VulkanCommandProcessor::MaybeFlushPerfStats() {
       free(d);
       if (auto p = r.find('('); p != std::string::npos) r.resize(p);
       return std::format("{}+{}", r, (char*)a - (char*)i.dli_saddr);
+#endif
     };
     std::string out;
     for (size_t j = 0; j < v.size() && j < 10; ++j) {

@@ -8,6 +8,7 @@
 #include <rex/ppc/hook.h>
 #include <rex/ppc/call.h>
 #include <rex/ppc/context.h>
+#include <rex/ppc/kernel_hook.h>
 #include <rex/ppc/fpu.h>
 #include <rex/ppc/stack.h>
 #include <rex/ppc/vmx.h>
@@ -227,7 +228,7 @@
 
 #define REX_CHECK_GLOBAL_LOCK() (static_cast<u64>(ctx.msr))
 
-#define REX_ENTER_GLOBAL_LOCK() (ctx.msr &= ~static_cast<u32>(0x8000))
+#define REX_ENTER_GLOBAL_LOCK() (ctx.msr &= ~static_cast<u32>(0x8000), ::rex::ppc::GuestGlobalLockEnter())
 
-#define REX_LEAVE_GLOBAL_LOCK() ((void)0)
+#define REX_LEAVE_GLOBAL_LOCK() (::rex::ppc::GuestGlobalLockLeave(ctx.msr))
 

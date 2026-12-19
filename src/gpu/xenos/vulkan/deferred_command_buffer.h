@@ -29,7 +29,26 @@
 #include <cstring>
 #include <chrono>
 #include <cstdio>
-// Reads /tmp/mw_skip (letters) at most every 250 ms so experiments toggle live in one session.
+#include <string>
+// TEMP diagnostics: files in /tmp (macOS/Linux) or %TEMP% (Windows).
+inline std::string MwDiagPath(const char* name) {
+#ifdef _WIN32
+  const char* tmp = std::getenv("TEMP");
+  return std::string(tmp ? tmp : ".") + "\\" + name;
+#else
+  return std::string("/tmp/") + name;
+#endif
+}
+inline std::FILE* MwDiagOpen(const char* name, const char* mode) {
+  const std::string path = MwDiagPath(name);
+#ifdef _WIN32
+  std::FILE* f = nullptr;
+  return fopen_s(&f, path.c_str(), mode) == 0 ? f : nullptr;
+#else
+  return std::fopen(path.c_str(), mode);
+#endif
+}
+// Reads mw_skip (letters) at most every 250 ms so experiments toggle live in one session.
 inline bool MwSkip(char c) {
   static char flags[32] = {};
   static std::chrono::steady_clock::time_point next{};
@@ -37,7 +56,7 @@ inline bool MwSkip(char c) {
   if (now >= next) {
     next = now + std::chrono::milliseconds(250);
     flags[0] = 0;
-    if (FILE* f = std::fopen("/tmp/mw_skip", "r")) {
+    if (FILE* f = MwDiagOpen("mw_skip", "r")) {
       size_t n = std::fread(flags, 1, sizeof(flags) - 1, f);
       flags[n] = 0;
       std::fclose(f);
