@@ -277,6 +277,9 @@ class VulkanPipelineCache {
     VkShaderModule geometry_shader = VK_NULL_HANDLE;
     /** VK_NULL_HANDLE when dynamic rendering is used. */
     VkRenderPass render_pass = VK_NULL_HANDLE;
+    // gpu.xenos.specialize_texture_signs: the signs words given to the shaders.
+    bool specialize_texture_signs = false;
+    std::array<u32, 8> texture_signs{};
   };
   struct PipelineCreationArgumentsPriorityComparator {
     bool operator()(const PipelineCreationArguments& a, const PipelineCreationArguments& b) const {
@@ -407,6 +410,28 @@ class VulkanPipelineCache {
   VkShaderModule depth_float24_round_fragment_shader_ = VK_NULL_HANDLE;
 
   std::unordered_map<PipelineDescription, Pipeline, PipelineDescription::Hasher> pipelines_;
+  // gpu.xenos.specialize_texture_signs: pipelines by description and the signs of the textures
+  // their shaders use; never stored (the Vulkan pipeline cache keeps their compiled code).
+  struct SpecializedKey {
+    PipelineDescription description;
+    std::array<u32, 8> texture_signs;
+    bool operator==(const SpecializedKey& other) const {
+      return description == other.description && texture_signs == other.texture_signs;
+    }
+  };
+  struct SpecializedKeyHasher {
+    size_t operator()(const SpecializedKey& key) const {
+      u64 h = key.description.GetHash();
+      for (u32 w : key.texture_signs) {
+        h = (h ^ w) * 0x100000001B3ull;
+      }
+      return size_t(h);
+    }
+  };
+  std::unordered_map<SpecializedKey,
+                     std::unique_ptr<std::pair<const PipelineDescription, Pipeline>>,
+                     SpecializedKeyHasher>
+      specialized_pipelines_;
 
   const std::pair<const PipelineDescription, Pipeline>* last_pipeline_ = nullptr;
   /** Pairs of submission index and pipeline. */

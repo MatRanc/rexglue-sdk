@@ -1092,10 +1092,12 @@ void SPIRVShaderTranslator::ProcessTextureFetchInstruction(
           builder_->makeIntConstant(static_cast<int>(fetch_constant_index >> 4)));
       id_vector_temp_.push_back(
           builder_->makeIntConstant(static_cast<int>((fetch_constant_index >> 2) & 3)));
-      spv::Id swizzled_signs_word = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
+      spv::Id swizzled_signs_word = TextureSignsWord(
+          fetch_constant_index,
+          builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
+                                                           uniform_system_constants_,
+                                                           id_vector_temp_),
+                               spv::NoPrecision));
       u32 swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
 
       spv::Builder::TextureParameters texture_parameters = {};

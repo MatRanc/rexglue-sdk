@@ -361,7 +361,15 @@ class SPIRVShaderTranslator : public ShaderTranslator {
     bool vertex_contraction_allowed = false;
     // gpu.xenos.fast_pixel_math.
     bool fast_pixel_math = false;
+    // gpu.xenos.specialize_texture_signs.
+    bool specialize_texture_signs = false;
   };
+
+  // gpu.xenos.specialize_texture_signs: specialization constant IDs of the 8 words of the swizzled
+  // texture signs system constant (4 fetch constants each); kTextureSignsDynamic reads the system
+  // constant (pipelines created without the specialization).
+  static constexpr u32 kSpecConstantTextureSignsFirst = 64;
+  static constexpr u32 kTextureSignsDynamic = 0xFFFFFFFFu;
 
   SPIRVShaderTranslator(const Features& features, bool native_2x_msaa_with_attachments,
                         bool native_2x_msaa_no_attachments, bool edram_fragment_shader_interlock,
@@ -718,6 +726,8 @@ class SPIRVShaderTranslator : public ShaderTranslator {
   spv::Id ZeroIfNan(spv::Id value, spv::Id replacement = spv::NoResult);
   // Fast pixel math is on for the shader being translated.
   bool fast_pixel_math_ = false;
+  spv::Id spec_texture_signs_[8];
+  spv::Id TextureSignsWord(u32 fetch_constant_index, spv::Id system_constant_word);
   /**
    * Conditionally discards the current fragment and changes the build point. Outstanding memory
    * exports are performed first.

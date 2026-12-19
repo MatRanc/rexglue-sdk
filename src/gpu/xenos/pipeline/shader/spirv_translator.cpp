@@ -168,7 +168,28 @@ u32 SPIRVShaderTranslator::GetModificationRegisterCount() const {
                           : modification.pixel.dynamic_addressable_register_count;
 }
 
+// Ported from arcanite24/shiftglue-sdk efcbb82 (Pinyon Shift): M4 Pro drive frame 10.9 -> 9.8 ms.
+spv::Id SPIRVShaderTranslator::TextureSignsWord(u32 fetch_constant_index,
+                                                spv::Id system_constant_word) {
+  if (!features_.specialize_texture_signs) {
+    return system_constant_word;
+  }
+  const u32 word = (fetch_constant_index >> 2) & 7;
+  if (spec_texture_signs_[word] == spv::NoResult) {
+    spv::Id spec = builder_->makeUintConstant(kTextureSignsDynamic, true);
+    builder_->addDecoration(spec, spv::DecorationSpecId, int(kSpecConstantTextureSignsFirst + word));
+    spec_texture_signs_[word] = spec;
+  }
+  spv::Id spec = spec_texture_signs_[word];
+  return builder_->createTriOp(
+      spv::OpSelect, builder_->makeUintType(32),
+      builder_->createBinOp(spv::OpINotEqual, builder_->makeBoolType(), spec,
+                            builder_->makeUintConstant(kTextureSignsDynamic)),
+      spec, system_constant_word);
+}
+
 void SPIRVShaderTranslator::StartTranslation() {
+  std::fill(std::begin(spec_texture_signs_), std::end(spec_texture_signs_), spv::NoResult);
   builder_ = std::make_unique<SPIRVBuilder>(features_.spirv_version, (kSPIRVMagicToolID << 16) | 1,
                                             nullptr);
   // Vertex shaders keep NoContraction for position invariance unless the title opts out

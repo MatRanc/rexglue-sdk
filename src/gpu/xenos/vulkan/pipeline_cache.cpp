@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <bit>
 #include <algorithm>
 
 #ifndef XXH_INLINE_ALL
@@ -99,6 +100,8 @@ bool VulkanPipelineCache::Initialize() {
   translator_features.vertex_contraction_allowed =
       command_processor_.GetXenosSettings().vertex_shader_contraction.Get();
   translator_features.fast_pixel_math = command_processor_.GetXenosSettings().fast_pixel_math.Get();
+  translator_features.specialize_texture_signs =
+      command_processor_.GetXenosSettings().specialize_texture_signs.Get();
   shader_translator_ = std::make_unique<SPIRVShaderTranslator>(
       translator_features,
       render_target_cache_.IsMSAA2xAttachmentsSupported(),
@@ -738,6 +741,13 @@ void VulkanPipelineCache::Shutdown() {
     }
   }
   pipelines_.clear();
+  for (const auto& [key, pipeline_pair] : specialized_pipelines_) {
+    VkPipeline pipeline = pipeline_pair->second.pipeline.load(std::memory_order_acquire);
+    if (pipeline != VK_NULL_HANDLE) {
+      dfn.vkDestroyPipeline(device, pipeline, nullptr);
+    }
+  }
+  specialized_pipelines_.clear();
 
   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
                                              depth_only_fragment_shader_);
@@ -991,6 +1001,49 @@ bool VulkanPipelineCache::ConfigurePipeline(
                 static_cast<u32>(primitive_processing_result.host_primitive_reset_enabled),
                 render_pass_key.key);
   }
+  if (command_processor_.GetXenosSettings().specialize_texture_signs.Get()) {
+    // The signs of the textures the shaders use, as the system constant holds them.
+    SpecializedKey key{description, {}};
+    u32 used_textures =
+        static_cast<const VulkanShader&>(vertex_shader->GetShader()).GetUsedTextureMaskAfterTranslation();
+    if (pixel_shader) {
+      used_textures |= static_cast<const VulkanShader&>(pixel_shader->GetShader())
+                           .GetUsedTextureMaskAfterTranslation();
+    }
+    const VulkanTextureCache& texture_cache = command_processor_.GetTextureCache();
+    for (u32 mask = used_textures; mask; mask &= mask - 1) {
+      const u32 index = u32(std::countr_zero(mask));
+      key.texture_signs[index >> 2] |= u32(texture_cache.GetActiveTextureSwizzledSigns(index))
+                                       << ((index & 3) * 8);
+    }
+    auto [entry, inserted] = specialized_pipelines_.try_emplace(key);
+    if (inserted) {
+      entry->second = std::make_unique<std::pair<const PipelineDescription, Pipeline>>(
+          description, Pipeline());
+      PipelineCreationArguments creation_arguments;
+      if (!TryGetPipelineCreationArgumentsForDescription(description, entry->second.get(),
+                                                         creation_arguments)) {
+        specialized_pipelines_.erase(entry);
+        return false;
+      }
+      creation_arguments.specialize_texture_signs = true;
+      creation_arguments.texture_signs = key.texture_signs;
+      if (!CreatePipeline(creation_arguments)) {
+        specialized_pipelines_.erase(entry);
+        return false;
+      }
+      entry->second->second.is_placeholder.store(false, std::memory_order_release);
+    }
+    Pipeline& specialized = entry->second->second;
+    last_pipeline_ = nullptr;
+    pipeline_out = specialized.pipeline.load(std::memory_order_acquire);
+    pipeline_layout_out = specialized.pipeline_layout.load(std::memory_order_acquire);
+    if (pipeline_handle_out) {
+      *pipeline_handle_out = &specialized;
+    }
+    return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
+  }
+
   if (last_pipeline_ && last_pipeline_->first == description) {
     VkPipeline last_pipeline = last_pipeline_->second.pipeline.load(std::memory_order_acquire);
     const IPipelineLayoutProvider* last_pipeline_layout =
@@ -2813,6 +2866,17 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
   std::array<VkPipelineShaderStageCreateInfo, 5> shader_stages;
   u32 shader_stage_count = 0;
 
+  std::array<VkSpecializationMapEntry, 8> texture_signs_entries;
+  for (u32 i = 0; i < 8; ++i) {
+    texture_signs_entries[i] = {SPIRVShaderTranslator::kSpecConstantTextureSignsFirst + i,
+                                u32(sizeof(u32) * i), sizeof(u32)};
+  }
+  VkSpecializationInfo texture_signs_specialization = {
+      u32(texture_signs_entries.size()), texture_signs_entries.data(),
+      sizeof(creation_arguments.texture_signs), creation_arguments.texture_signs.data()};
+  const VkSpecializationInfo* guest_specialization =
+      creation_arguments.specialize_texture_signs ? &texture_signs_specialization : nullptr;
+
   REX_ASSERT(creation_arguments.vertex_shader->IsTranslated());
   if (!creation_arguments.vertex_shader->IsValid()) {
     return false;
@@ -2831,7 +2895,7 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
     shader_stage_vertex.stage = VK_SHADER_STAGE_VERTEX_BIT;
     shader_stage_vertex.module = creation_arguments.tessellation_vertex_shader;
     shader_stage_vertex.pName = "main";
-    shader_stage_vertex.pSpecializationInfo = nullptr;
+    shader_stage_vertex.pSpecializationInfo = guest_specialization;
 
     VkPipelineShaderStageCreateInfo& shader_stage_tess_control =
         shader_stages[shader_stage_count++];
@@ -2861,7 +2925,7 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
     shader_stage_vertex.module = creation_arguments.vertex_shader->GetShaderModule();
     REX_ASSERT(shader_stage_vertex.module != VK_NULL_HANDLE);
     shader_stage_vertex.pName = "main";
-    shader_stage_vertex.pSpecializationInfo = nullptr;
+    shader_stage_vertex.pSpecializationInfo = guest_specialization;
   }
   if (creation_arguments.geometry_shader != VK_NULL_HANDLE) {
     if (tessellated) {
@@ -2883,7 +2947,7 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
   shader_stage_fragment.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
   shader_stage_fragment.module = VK_NULL_HANDLE;
   shader_stage_fragment.pName = "main";
-  shader_stage_fragment.pSpecializationInfo = nullptr;
+  shader_stage_fragment.pSpecializationInfo = guest_specialization;
   if (fragment_shader_override != VK_NULL_HANDLE) {
     shader_stage_fragment.module = fragment_shader_override;
   } else if (creation_arguments.pixel_shader) {

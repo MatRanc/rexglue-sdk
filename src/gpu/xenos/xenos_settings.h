@@ -84,6 +84,12 @@ class XenosSettings : public SettingOwner {
               "rule (0 * anything = 0) only to products that come out NaN, so multiply-adds can "
               "fuse. A NaN operand times a nonzero one also gives 0",
               kRestart);
+  REX_SETTING(bool, specialize_texture_signs, false,
+              "Make each texture fetch's signedness (unsigned, signed, biased, gamma) a "
+              "specialization constant set from the bound textures when the pipeline is created, "
+              "so drivers fold the per-fetch switch away (Vulkan; about 10% of GPU frame time on "
+              "Apple GPUs in shading-bound titles)",
+              kRestart);
   REX_SETTING(bool, vertex_shader_contraction, false,
               "Allow fused multiply-add in translated vertex shaders. Much faster on MoltenVK, but "
               "positions may differ slightly between passes (possible z-fighting)",
