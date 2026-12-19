@@ -455,12 +455,14 @@ class VulkanCommandProcessor : public CommandProcessor {
   enum SwapFxaaDescriptorSet : u8 {
     kSwapFXAADescriptorSetSource,
     kSwapFXAADescriptorSetDestination,
+    kSwapFXAADescriptorSetHistory,
 
     kSwapFXAADescriptorSetCount,
   };
   struct SwapFXAAConstants {
     u32 size[2];
     f32 size_inv[2];
+    f32 blend;  // Weight of the previous output (frame_blend_percent / 100).
   };
 
   /** Framebuffer for the current guest output image, with usage tracking. */
@@ -733,6 +735,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::array<VkDescriptorSet, kMaxFramesInFlight> swap_descriptors_fxaa_source_;
   std::array<VkDescriptorSet, kMaxFramesInFlight> swap_descriptors_destination_storage_;
   std::array<VkDescriptorSet, kMaxFramesInFlight> swap_descriptors_fxaa_destination_storage_;
+  std::array<VkDescriptorSet, kMaxFramesInFlight> swap_descriptors_fxaa_history_;
 
   VkSampler swap_sampler_linear_clamp_ = VK_NULL_HANDLE;
 
@@ -766,6 +769,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkImage swap_fxaa_source_image_ = VK_NULL_HANDLE;
   VkDeviceMemory swap_fxaa_source_image_memory_ = VK_NULL_HANDLE;
   VkImageView swap_fxaa_source_image_view_ = VK_NULL_HANDLE;
+  // Previous FXAA output for frame_blend_percent; same size and lifetime as the FXAA source image.
+  VkImage swap_fxaa_history_image_ = VK_NULL_HANDLE;
+  VkDeviceMemory swap_fxaa_history_image_memory_ = VK_NULL_HANDLE;
+  VkImageView swap_fxaa_history_image_view_ = VK_NULL_HANDLE;
+  bool swap_fxaa_history_valid_ = false;
   u32 swap_fxaa_source_image_width_ = 0;
   u32 swap_fxaa_source_image_height_ = 0;
   u64 swap_fxaa_source_image_submission_ = 0;

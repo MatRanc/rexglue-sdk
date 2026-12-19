@@ -111,6 +111,10 @@ class VulkanSettings : public SettingOwner {
               "Log GPU frame, render-pass, memexport, and resolve readback stats every 5 seconds "
               "(diagnostic)");
   REX_SETTING(bool, render_pass_clear, true, "Clear render pass during presentation");
+  REX_SETTING(i32, frame_blend_percent, 0,
+              "With an FXAA swap effect, mix this percent of the previous output into each frame "
+              "(cheap temporal smoothing: less shimmer and one-frame flashes, some ghosting)",
+              Range{0, 90});
   REX_SETTING(bool, low_latency_present, false,
               "Ask for 2 swapchain images instead of 3: one less frame queued for the display "
               "(less input lag with vsync), at the risk of more missed refreshes",

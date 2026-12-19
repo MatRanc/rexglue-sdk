@@ -182,10 +182,12 @@ layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform XeFXAAConstants {
   uvec2 xe_fxaa_size;
   vec2 xe_fxaa_size_inv;
+  float xe_fxaa_blend;
 };
 
 layout(set = 0, binding = 0) uniform sampler2D xe_fxaa_source;
 layout(set = 1, binding = 0, rgb10_a2) writeonly uniform image2D xe_fxaa_dest;
+layout(set = 2, binding = 0, rgba16f) uniform image2D xe_fxaa_history;
 
 const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
 const float kEdgeThreshold = 0.063;
@@ -243,6 +245,10 @@ void main() {
     result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
   }
 
+  if (xe_fxaa_blend > 0.0) {
+    result = mix(result, imageLoad(xe_fxaa_history, ivec2(pixel)).rgb, xe_fxaa_blend);
+  }
+  imageStore(xe_fxaa_history, ivec2(pixel), vec4(result, 1.0));
   imageStore(xe_fxaa_dest, ivec2(pixel), vec4(result, 1.0));
 }
 )"
@@ -252,10 +258,12 @@ layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 layout(push_constant) uniform XeFXAAConstants {
   uvec2 xe_fxaa_size;
   vec2 xe_fxaa_size_inv;
+  float xe_fxaa_blend;
 };
 
 layout(set = 0, binding = 0) uniform sampler2D xe_fxaa_source;
 layout(set = 1, binding = 0, rgb10_a2) writeonly uniform image2D xe_fxaa_dest;
+layout(set = 2, binding = 0, rgba16f) uniform image2D xe_fxaa_history;
 
 const vec3 kLumaWeights = vec3(0.299, 0.587, 0.114);
 const float kEdgeThreshold = 0.166;
@@ -313,6 +321,10 @@ void main() {
     result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
   }
 
+  if (xe_fxaa_blend > 0.0) {
+    result = mix(result, imageLoad(xe_fxaa_history, ivec2(pixel)).rgb, xe_fxaa_blend);
+  }
+  imageStore(xe_fxaa_history, ivec2(pixel), vec4(result, 1.0));
   imageStore(xe_fxaa_dest, ivec2(pixel), vec4(result, 1.0));
 }
 )";
@@ -1235,8 +1247,8 @@ bool VulkanCommandProcessor::SetupContext() {
     VkDescriptorPoolSize& swap_descriptor_pool_size_storage_image =
         swap_descriptor_pool_sizes[swap_descriptor_pool_create_info.poolSizeCount++];
     swap_descriptor_pool_size_storage_image.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    swap_descriptor_pool_size_storage_image.descriptorCount = kMaxFramesInFlight * 2;
-    swap_descriptor_pool_create_info.maxSets += kMaxFramesInFlight * 2;
+    swap_descriptor_pool_size_storage_image.descriptorCount = kMaxFramesInFlight * 3;
+    swap_descriptor_pool_create_info.maxSets += kMaxFramesInFlight * 3;
   }
   u32 gamma_ramp_buffer_view_count = 2 * gamma_ramp_frame_count;
   {
@@ -1296,6 +1308,12 @@ bool VulkanCommandProcessor::SetupContext() {
       REXGPU_FAIL(false,
                   "Failed to allocate the presentation FXAA destination storage image "
                   "descriptor sets");
+    }
+  }
+  for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+    if (dfn.vkAllocateDescriptorSets(device, &swap_descriptor_set_allocate_info,
+                                     &swap_descriptors_fxaa_history_[i]) != VK_SUCCESS) {
+      REXGPU_FAIL(false, "Failed to allocate the presentation FXAA history descriptor sets");
     }
   }
 
@@ -1388,6 +1406,8 @@ bool VulkanCommandProcessor::SetupContext() {
   swap_fxaa_descriptor_set_layouts[kSwapFXAADescriptorSetSource] =
       swap_descriptor_set_layout_combined_image_sampler_;
   swap_fxaa_descriptor_set_layouts[kSwapFXAADescriptorSetDestination] =
+      swap_descriptor_set_layout_storage_image_;
+  swap_fxaa_descriptor_set_layouts[kSwapFXAADescriptorSetHistory] =
       swap_descriptor_set_layout_storage_image_;
   VkPushConstantRange swap_fxaa_push_constant_range;
   swap_fxaa_push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -2738,7 +2758,33 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
             dfn.vkUpdateDescriptorSets(device, 1, &swap_descriptor_fxaa_destination_storage_write,
                                        0, nullptr);
 
+            PushImageMemoryBarrier(
+                swap_fxaa_history_image_, guest_output_subresource_range,
+                swap_fxaa_history_valid_ ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                         : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                swap_fxaa_history_valid_ ? VK_ACCESS_SHADER_WRITE_BIT : 0,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                swap_fxaa_history_valid_ ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_GENERAL);
+            SubmitBarriers(true);
+            VkDescriptorSet swap_descriptor_fxaa_history =
+                swap_descriptors_fxaa_history_[swap_frame_index];
+            VkDescriptorImageInfo swap_descriptor_fxaa_history_image_info = {
+                VK_NULL_HANDLE, swap_fxaa_history_image_view_, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet swap_descriptor_fxaa_history_write =
+                swap_descriptor_fxaa_destination_storage_write;
+            swap_descriptor_fxaa_history_write.dstSet = swap_descriptor_fxaa_history;
+            swap_descriptor_fxaa_history_write.pImageInfo = &swap_descriptor_fxaa_history_image_info;
+            dfn.vkUpdateDescriptorSets(device, 1, &swap_descriptor_fxaa_history_write, 0, nullptr);
+            const f32 swap_fxaa_blend =
+                swap_fxaa_history_valid_
+                    ? f32(GetVulkanSettings().frame_blend_percent.Get()) * 0.01f
+                    : 0.0f;
+            swap_fxaa_history_valid_ = true;
+
             std::array<VkDescriptorSet, kSwapFXAADescriptorSetCount> swap_fxaa_descriptor_sets{};
+            swap_fxaa_descriptor_sets[kSwapFXAADescriptorSetHistory] = swap_descriptor_fxaa_history;
             swap_fxaa_descriptor_sets[kSwapFXAADescriptorSetSource] = swap_descriptor_fxaa_source;
             swap_fxaa_descriptor_sets[kSwapFXAADescriptorSetDestination] =
                 swap_descriptor_fxaa_destination_storage;
@@ -2749,7 +2795,8 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
             SwapFXAAConstants swap_fxaa_constants = {
                 {guest_output_width, guest_output_height},
                 {1.0f / static_cast<f32>(guest_output_width),
-                 1.0f / static_cast<f32>(guest_output_height)}};
+                 1.0f / static_cast<f32>(guest_output_height)},
+                swap_fxaa_blend};
             deferred_command_buffer_.CmdVkPushConstants(
                 swap_fxaa_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                 sizeof(swap_fxaa_constants), &swap_fxaa_constants);
@@ -6344,6 +6391,17 @@ bool VulkanCommandProcessor::EnsureSwapFXAASourceImage(u32 width, u32 height) {
   swap_fxaa_source_access_mask_ = 0;
   swap_fxaa_source_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
 
+  if (swap_fxaa_history_image_ != VK_NULL_HANDLE) {
+    const u64 deferred_destroy_submission = GetCurrentSubmission();
+    destroy_image_views_.emplace_back(deferred_destroy_submission, swap_fxaa_history_image_view_);
+    destroy_images_.emplace_back(deferred_destroy_submission, swap_fxaa_history_image_);
+    destroy_memory_.emplace_back(deferred_destroy_submission, swap_fxaa_history_image_memory_);
+    swap_fxaa_history_image_view_ = VK_NULL_HANDLE;
+    swap_fxaa_history_image_ = VK_NULL_HANDLE;
+    swap_fxaa_history_image_memory_ = VK_NULL_HANDLE;
+  }
+  swap_fxaa_history_valid_ = false;
+
   VkImageCreateInfo image_create_info;
   image_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   image_create_info.pNext = nullptr;
@@ -6389,6 +6447,19 @@ bool VulkanCommandProcessor::EnsureSwapFXAASourceImage(u32 width, u32 height) {
     return false;
   }
 
+  if (!gpu::vulkan::objects::CreateDedicatedAllocationImage(
+          vulkan_device, image_create_info, gpu::vulkan::objects::MemoryPurpose::kDeviceLocal,
+          swap_fxaa_history_image_, swap_fxaa_history_image_memory_)) {
+    REXGPU_ERROR("Failed to create the FXAA history image");
+    return false;
+  }
+  image_view_create_info.image = swap_fxaa_history_image_;
+  if (dfn.vkCreateImageView(device, &image_view_create_info, nullptr,
+                            &swap_fxaa_history_image_view_) != VK_SUCCESS) {
+    REXGPU_ERROR("Failed to create the FXAA history image view");
+    return false;
+  }
+
   swap_fxaa_source_image_width_ = width;
   swap_fxaa_source_image_height_ = height;
   swap_fxaa_source_image_submission_ = 0;
@@ -6407,6 +6478,12 @@ void VulkanCommandProcessor::DestroySwapFXAASourceImage() {
   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImage, device, swap_fxaa_source_image_);
   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                              swap_fxaa_source_image_memory_);
+  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImageView, device,
+                                             swap_fxaa_history_image_view_);
+  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyImage, device, swap_fxaa_history_image_);
+  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                             swap_fxaa_history_image_memory_);
+  swap_fxaa_history_valid_ = false;
   swap_fxaa_source_image_width_ = 0;
   swap_fxaa_source_image_height_ = 0;
   swap_fxaa_source_image_submission_ = 0;
