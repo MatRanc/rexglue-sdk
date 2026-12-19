@@ -2908,9 +2908,23 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
         // TEMP diagnostic: `touch /tmp/mw_shot` -> next frame written to /tmp/mw_shot.ppm.
         VkBuffer shot_buffer = VK_NULL_HANDLE;
         VkDeviceMemory shot_memory = VK_NULL_HANDLE;
+        // `echo N > mw_shot` (N > 1): the next N consecutive frames go to mw_seq_NNN.ppm, then
+        // mw_seq_done is written.
+        static u32 shot_remaining = 0, shot_index = 0, shot_count = 0;
         if (std::FILE* shot_req = MwDiagOpen("mw_shot", "r")) {
+          int n = 0;
+          if (std::fscanf(shot_req, "%d", &n) != 1 || n < 1) {
+            n = 1;
+          }
           std::fclose(shot_req);
           std::remove(MwDiagPath("mw_shot").c_str());
+          std::remove(MwDiagPath("mw_seq_done").c_str());
+          shot_remaining = u32(n);
+          shot_count = u32(n);
+          shot_index = 0;
+        }
+        if (shot_remaining) {
+          --shot_remaining;
           if (gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
                   vulkan_device, VkDeviceSize(guest_output_width) * guest_output_height * 4,
                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, gpu::vulkan::objects::MemoryPurpose::kReadback,
@@ -2950,7 +2964,10 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
             VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, shot_memory,
                                       0, VK_WHOLE_SIZE};
             dfn.vkInvalidateMappedMemoryRanges(device, 1, &mr);
-            if (std::FILE* f = MwDiagOpen("mw_shot.ppm.tmp", "wb")) {
+            const bool shot_seq = shot_count > 1;
+            const std::string shot_name =
+                shot_seq ? std::format("mw_seq_{:03}.ppm", shot_index++) : std::string("mw_shot.ppm.tmp");
+            if (std::FILE* f = MwDiagOpen(shot_name.c_str(), "wb")) {
               std::fprintf(f, "P6\n%u %u\n255\n", guest_output_width, guest_output_height);
               const u32* px = static_cast<const u32*>(mapping);
               std::vector<u8> row(size_t(guest_output_width) * 3);
@@ -2964,8 +2981,15 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                 std::fwrite(row.data(), 1, row.size(), f);
               }
               std::fclose(f);
-              std::remove(MwDiagPath("mw_shot.ppm").c_str());
-              std::rename(MwDiagPath("mw_shot.ppm.tmp").c_str(), MwDiagPath("mw_shot.ppm").c_str());
+              if (!shot_seq) {
+                std::remove(MwDiagPath("mw_shot.ppm").c_str());
+                std::rename(MwDiagPath("mw_shot.ppm.tmp").c_str(),
+                            MwDiagPath("mw_shot.ppm").c_str());
+              } else if (!shot_remaining) {
+                if (std::FILE* done = MwDiagOpen("mw_seq_done", "wb")) {
+                  std::fclose(done);
+                }
+              }
             }
             dfn.vkUnmapMemory(device, shot_memory);
           }
@@ -3231,15 +3255,19 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
 
 void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer,
-    VkImageView transfer_dest_view, bool transfer_dest_is_depth) {
+    VkImageView transfer_dest_view, bool transfer_dest_is_depth,
+    const VkClearValue* load_clear_value, u32 load_clear_owned_max_y) {
   SubmitBarriers(false);
   const gpu::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
   bool use_dynamic_rendering = GetVulkanSettings().dynamic_rendering.Get() &&
                                vulkan_device->GetProperties().dynamicRendering;
+  // A load clear (folded pending clear) only works through dynamic rendering, and needs a new
+  // pass: the caller flushes the clear itself otherwise.
+  REX_ASSERT(!load_clear_value || use_dynamic_rendering);
 
   if (use_dynamic_rendering) {
     if (in_render_pass_ && current_framebuffer_ == framebuffer &&
-        current_render_pass_ == VK_NULL_HANDLE) {
+        current_render_pass_ == VK_NULL_HANDLE && !load_clear_value) {
       return;
     }
   } else {
@@ -3277,9 +3305,10 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       depth_attachment.resolveMode = VK_RESOLVE_MODE_NONE;
       depth_attachment.resolveImageView = VK_NULL_HANDLE;
       depth_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-      depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      depth_attachment.loadOp =
+          load_clear_value ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
       depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-      depth_attachment.clearValue = {};
+      depth_attachment.clearValue = load_clear_value ? *load_clear_value : VkClearValue{};
       stencil_attachment = depth_attachment;
     } else {
       color_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -3289,9 +3318,10 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       color_attachment.resolveMode = VK_RESOLVE_MODE_NONE;
       color_attachment.resolveImageView = VK_NULL_HANDLE;
       color_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-      color_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      color_attachment.loadOp =
+          load_clear_value ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
       color_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-      color_attachment.clearValue = {};
+      color_attachment.clearValue = load_clear_value ? *load_clear_value : VkClearValue{};
     }
 
     VkRenderingInfo rendering_info = {};
@@ -3323,7 +3353,8 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
                                                   VK_SUBPASS_CONTENTS_INLINE);
   }
   if (GetVulkanSettings().tight_render_area.Get()) {
-    deferred_command_buffer_.TrackRenderAreaOfLastBegin();
+    deferred_command_buffer_.TrackRenderAreaOfLastBegin(load_clear_value ? load_clear_owned_max_y
+                                                                         : UINT32_MAX);
   }
   in_render_pass_ = true;
 }
@@ -3568,6 +3599,14 @@ void VulkanCommandProcessor::MaybeFlushPerfStats() {
       perf_stats_.resolve_readbacks * inv_frames,
       static_cast<double>(perf_stats_.resolve_readback_bytes) / (1024.0 * 1024.0) * inv_frames,
       static_cast<double>(perf_stats_.resolve_memcpy_us) / 1000.0 * inv_frames, rb_detail);
+  {
+    std::string why;
+    for (u32 r = 0; r < 13; ++r) {
+      why += std::format("{}{:.1f}", r ? "/" : "", perf_stats_.clear_reason[r] * inv_frames);
+    }
+    REXGPU_INFO("[clr-why] xfer/sepview/partial/nodyn/diffval | flush: xfer-dst/dump/other/xfer-src/hd-src | folded-into-xfer/-/xfer-as-clear = {} deferred={:.1f}",
+                why, perf_stats_.deferred_resolve_clears * inv_frames);
+  }
 
   {  // TEMP: top render pass enders
     std::vector<std::pair<u32, u64>> v;

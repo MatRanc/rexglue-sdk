@@ -324,10 +324,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     }
     bool HasPendingClear() const { return has_pending_clear_; }
     const VkClearValue& GetPendingClearValue() const { return pending_clear_value_; }
-    void SetPendingClear(const VkClearValue& value) {
+    void SetPendingClear(const VkClearValue& value, u64 guest_bits) {
       pending_clear_value_ = value;
+      pending_clear_guest_bits_ = guest_bits;
       has_pending_clear_ = true;
     }
+    // EDRAM bits of the pending clear (the guest resolve clear value).
+    u64 GetPendingClearGuestBits() const { return pending_clear_guest_bits_; }
     void ClearPendingClear() { has_pending_clear_ = false; }
     VkDescriptorSet GetDescriptorSetTransferSource() const {
       gpu::vulkan::SingleLayoutDescriptorSetPool& descriptor_set_pool =
@@ -388,6 +391,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     u32 temporary_sort_index_ = 0;
     bool has_pending_clear_ = false;
     VkClearValue pending_clear_value_ = {};
+    u64 pending_clear_guest_bits_ = 0;
   };
 
   struct FramebufferKey {
@@ -794,7 +798,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    * @param render_target_count Length of the render_targets and render_target_transfers arrays.
    * @param render_targets Render target pointers, each of which may be null.
    */
-  void FlushPendingClear(VulkanRenderTarget& vulkan_rt);
+  void FlushPendingClear(VulkanRenderTarget& vulkan_rt, u32 reason = 7);
+  VkClearValue GuestClearValueToVulkan(RenderTargetKey key, u64 clear_value) const;
+  // Per destination of the current PerformTransfersAndResolveClears: for each transfer, whether
+  // its source only holds a pending clear (bit 63 clear = yes, then the destination's EDRAM
+  // bits), so the transfer becomes a clear of the destination rectangles.
+  std::vector<u64> transfer_clear_bits_[1 + xenos::kMaxColorRenderTargets];
+  std::vector<Transfer> copy_transfers_;
   void PerformTransfersAndResolveClears(
       u32 render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,

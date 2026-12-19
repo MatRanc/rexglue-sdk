@@ -58,6 +58,9 @@ class VulkanSettings : public SettingOwner {
               "Shrink each render target cache render pass to the area its draws and clears touch "
               "instead of the whole EDRAM-sized framebuffer (tile-based GPUs load and store the "
               "whole render area of every pass)");
+  REX_SETTING(bool, fold_clears_into_transfers, true,
+              "When a render target with a deferred clear receives ownership transfers, begin the "
+              "transfer pass with LOAD_OP_CLEAR instead of a separate clear render pass");
   REX_SETTING(bool, threaded_submission, true,
               "Record Vulkan command buffers from deferred commands and submit them on a dedicated "
               "thread instead of the GPU command processor thread",

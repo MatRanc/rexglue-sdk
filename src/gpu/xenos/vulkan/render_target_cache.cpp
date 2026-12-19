@@ -4405,10 +4405,11 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
   return transfer_pipelines_.emplace(key, pipelines).first->second.data();
 }
 
-void VulkanRenderTargetCache::FlushPendingClear(VulkanRenderTarget& vulkan_rt) {
+void VulkanRenderTargetCache::FlushPendingClear(VulkanRenderTarget& vulkan_rt, u32 reason) {
   if (!vulkan_rt.HasPendingClear()) {
     return;
   }
+  command_processor_.RecordClearReason(reason);
   const VkClearValue clear_value = vulkan_rt.GetPendingClearValue();
   vulkan_rt.ClearPendingClear();
 
@@ -4483,15 +4484,75 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
 
   // Flush any deferred LOAD_OP_CLEAR on RTs that are read as transfer sources or written by
   // transfers before pushing image barriers.
+  // Transfers out of a render target that only holds a pending (deferred) clear copy that clear
+  // value: they become clears of the destination rectangles instead (the source keeps its pending
+  // clear, no clear pass for the source and no copy draw for the destination).
+  const bool transfer_clears_enabled =
+      command_processor_.GetVulkanSettings().fold_clears_into_transfers.Get();
+  for (u32 i = 0; i < render_target_count; ++i) {
+    std::vector<u64>& clear_bits = transfer_clear_bits_[i];
+    clear_bits.clear();
+    if (!render_targets[i]) {
+      continue;
+    }
+    const RenderTargetKey dest_key = render_targets[i]->GetKey();
+    for (const Transfer& transfer : render_target_transfers[i]) {
+      u64 bits = u64(1) << 63;
+      auto& source_vulkan_rt = *static_cast<VulkanRenderTarget*>(transfer.source);
+      if (transfer_clears_enabled && !transfer.host_depth_source &&
+          source_vulkan_rt.HasPendingClear()) {
+        const RenderTargetKey source_key = source_vulkan_rt.GetKey();
+        u64 source_bits = source_vulkan_rt.GetPendingClearGuestBits();
+        bool source_64bpp = source_key.Is64bpp(), dest_64bpp = dest_key.Is64bpp();
+        u32 lo = u32(source_bits), hi = u32(source_bits >> 32);
+        if (!source_64bpp) {
+          bits = dest_64bpp ? (u64(lo) | (u64(lo) << 32)) : u64(lo);
+        } else if (dest_64bpp) {
+          bits = source_bits & ~(u64(1) << 63);
+          if (source_bits >> 63) {
+            bits = u64(1) << 63;  // Can't be represented with the marker bit, keep the copy.
+          }
+        } else if (lo == hi) {
+          bits = u64(lo);
+        }
+      }
+      clear_bits.push_back(bits);
+    }
+  }
+
+  // A destination's own pending clear is instead folded into its transfer pass as LOAD_OP_CLEAR
+  // (clear, then the transfers on top), unless the destination is also read as a source here.
   for (u32 i = 0; i < render_target_count; ++i) {
     if (!render_targets[i] || render_target_transfers[i].empty()) {
       continue;
     }
-    FlushPendingClear(*static_cast<VulkanRenderTarget*>(render_targets[i]));
-    for (const Transfer& transfer : render_target_transfers[i]) {
-      FlushPendingClear(*static_cast<VulkanRenderTarget*>(transfer.source));
+    bool read_as_source = false;
+    for (u32 k = 0; k < render_target_count && !read_as_source; ++k) {
+      for (size_t t = 0; t < render_target_transfers[k].size(); ++t) {
+        const Transfer& transfer = render_target_transfers[k][t];
+        if (transfer.source == render_targets[i] ||
+            transfer.host_depth_source == render_targets[i]) {
+          // A clear transfer reads the pending clear value, already captured above.
+          if (!(transfer_clear_bits_[k][t] >> 63) && transfer.source == render_targets[i]) {
+            continue;
+          }
+          read_as_source = true;
+          break;
+        }
+      }
+    }
+    if (read_as_source || !use_dynamic_rendering ||
+        !command_processor_.GetVulkanSettings().fold_clears_into_transfers.Get()) {
+      FlushPendingClear(*static_cast<VulkanRenderTarget*>(render_targets[i]), 5);
+    }
+    for (size_t t = 0; t < render_target_transfers[i].size(); ++t) {
+      const Transfer& transfer = render_target_transfers[i][t];
+      if (!(transfer_clear_bits_[i][t] >> 63)) {
+        continue;
+      }
+      FlushPendingClear(*static_cast<VulkanRenderTarget*>(transfer.source), 8);
       if (transfer.host_depth_source) {
-        FlushPendingClear(*static_cast<VulkanRenderTarget*>(transfer.host_depth_source));
+        FlushPendingClear(*static_cast<VulkanRenderTarget*>(transfer.host_depth_source), 9);
       }
     }
   }
@@ -4688,8 +4749,17 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       continue;
     }
 
-    const std::vector<Transfer>& current_transfers = render_target_transfers[i];
-    if (current_transfers.empty() && !resolve_clear_needed) {
+    copy_transfers_.clear();
+    bool has_clear_transfers = false;
+    for (size_t t = 0; t < render_target_transfers[i].size(); ++t) {
+      if (transfer_clear_bits_[i][t] >> 63) {
+        copy_transfers_.push_back(render_target_transfers[i][t]);
+      } else {
+        has_clear_transfers = true;
+      }
+    }
+    const std::vector<Transfer>& current_transfers = copy_transfers_;
+    if (current_transfers.empty() && !has_clear_transfers && !resolve_clear_needed) {
       continue;
     }
 
@@ -4738,6 +4808,30 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     // The render pass is entered later, as source barriers may be inserted.
     VkImageView transfer_dest_view = dest_rt_key.is_depth ? dest_vulkan_rt.GetViewDepthStencil()
                                                           : dest_vulkan_rt.GetViewColorTransfer();
+    // Enters the transfer pass of the destination; a pending clear of the destination becomes
+    // its LOAD_OP_CLEAR.
+    auto enter_dest_transfer_pass = [&]() {
+      VkClearValue folded_clear_value;
+      const VkClearValue* folded_clear = nullptr;
+      u32 folded_clear_owned_max_y = UINT32_MAX;
+      if (dest_vulkan_rt.HasPendingClear()) {
+        folded_clear_value = dest_vulkan_rt.GetPendingClearValue();
+        folded_clear = &folded_clear_value;
+        dest_vulkan_rt.ClearPendingClear();
+        u32 owned_end_tiles;
+        GetOwnedEndTiles(&dest_rt_key, 1, &owned_end_tiles);
+        u32 pitch_tiles = std::max(dest_rt_key.GetPitchTiles(), u32(1));
+        folded_clear_owned_max_y =
+            ((owned_end_tiles + pitch_tiles - 1) / pitch_tiles) *
+            (xenos::kEDRAMTileHeightSamples >>
+             u32(dest_rt_key.msaa_samples >= xenos::MSAASamples::k2X)) *
+            GetDrawResolutionScaleY();
+        command_processor_.RecordClearReason(10);
+      }
+      command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth,
+          folded_clear, folded_clear_owned_max_y);
+    };
 
     if (!current_transfers.empty()) {
       u32 dest_pitch_tiles = dest_rt_key.GetPitchTiles();
@@ -4857,8 +4951,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         }
       }
 
-      command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
-          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
+      enter_dest_transfer_pass();
       command_processor_.RecordTransferPassStat(false);
       if (command_processor_.IsXrayRecording() && !current_transfers.empty()) {
         const RenderTargetKey src_key = current_transfers.front().source->GetKey();
@@ -5165,6 +5258,45 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       }
     }
 
+    if (has_clear_transfers) {
+      bool entered = !current_transfers.empty();
+      for (size_t t = 0; t < render_target_transfers[i].size(); ++t) {
+        u64 bits = transfer_clear_bits_[i][t];
+        if (bits >> 63) {
+          continue;
+        }
+        Transfer::Rectangle rects[Transfer::kMaxRectanglesWithCutout];
+        u32 rect_count = render_target_transfers[i][t].GetRectangles(
+            dest_rt_key.base_tiles, dest_rt_key.GetPitchTiles(), dest_rt_key.msaa_samples,
+            dest_rt_key.Is64bpp(), rects, resolve_clear_rectangle);
+        if (!rect_count) {
+          continue;
+        }
+        if (!entered) {
+          enter_dest_transfer_pass();
+          command_processor_.RecordTransferPassStat(true);
+          entered = true;
+        }
+        VkClearAttachment clear_attachment;
+        clear_attachment.aspectMask =
+            dest_rt_key.is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                                 : VK_IMAGE_ASPECT_COLOR_BIT;
+        clear_attachment.colorAttachment = 0;
+        clear_attachment.clearValue = GuestClearValueToVulkan(dest_rt_key, bits);
+        VkClearRect clear_rects[Transfer::kMaxRectanglesWithCutout];
+        for (u32 r = 0; r < rect_count; ++r) {
+          clear_rects[r].rect.offset.x = i32(rects[r].x_pixels * GetDrawResolutionScaleX());
+          clear_rects[r].rect.offset.y = i32(rects[r].y_pixels * GetDrawResolutionScaleY());
+          clear_rects[r].rect.extent.width = rects[r].width_pixels * GetDrawResolutionScaleX();
+          clear_rects[r].rect.extent.height = rects[r].height_pixels * GetDrawResolutionScaleY();
+          clear_rects[r].baseArrayLayer = 0;
+          clear_rects[r].layerCount = 1;
+        }
+        command_buffer.CmdVkClearAttachments(1, &clear_attachment, rect_count, clear_rects);
+        command_processor_.RecordClearReason(12);
+      }
+    }
+
     if (resolve_clear_needed) {
       VkClearAttachment resolve_clear_attachment;
       resolve_clear_attachment.colorAttachment = 0;
@@ -5288,7 +5420,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           DoesRectCoverAllOwnedTiles(dest_rt_key, *resolve_clear_rectangle,
                                      dest_rt_key.is_depth != 0)) {
         command_processor_.EndRenderPass();
-        dest_vulkan_rt.SetPendingClear(resolve_clear_attachment.clearValue);
+        dest_vulkan_rt.SetPendingClear(resolve_clear_attachment.clearValue, clear_value);
         continue;
       }
       if (current_transfers.empty() && dest_vulkan_rt.HasPendingClear()) {
@@ -5299,14 +5431,139 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
                         &resolve_clear_attachment.clearValue, sizeof(VkClearValue)) == 0) {
           continue;
         }
-        FlushPendingClear(dest_vulkan_rt);
+        FlushPendingClear(dest_vulkan_rt, 4);
       }
+      command_processor_.RecordClearReason(
+          !current_transfers.empty() ? 0
+          : !use_dynamic_rendering  ? 3
+          : (!dest_rt_key.is_depth &&
+             dest_vulkan_rt.GetViewColorTransferSeparate() != VK_NULL_HANDLE)
+              ? 1
+              : 2);
       command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
           transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
       command_processor_.RecordTransferPassStat(true);
       command_buffer.CmdVkClearAttachments(1, &resolve_clear_attachment, 1, &resolve_clear_rect);
     }
   }
+}
+
+VkClearValue VulkanRenderTargetCache::GuestClearValueToVulkan(RenderTargetKey key,
+                                                             u64 clear_value) const {
+  // Same conversion as resolve clears (the guest EDRAM bits of the clear to the host value of the
+  // render target's transfer view).
+  VkClearValue v = {};
+      if (key.is_depth) {
+        u32 depth_guest_clear_value = (static_cast<u32>(clear_value) >> 8) & 0xFFFFFF;
+        switch (key.GetDepthFormat()) {
+          case xenos::DepthRenderTargetFormat::kD24S8:
+            v.depthStencil.depth =
+                xenos::UNorm24To32(depth_guest_clear_value);
+            break;
+          case xenos::DepthRenderTargetFormat::kD24FS8:
+            // Accounts for the remapping of [0, 2) to [0, 1).
+            v.depthStencil.depth =
+                xenos::Float20e4To32(depth_guest_clear_value) * 0.5f;
+            break;
+        }
+        v.depthStencil.stencil =
+            static_cast<u32>(clear_value) & 0xFF;
+      } else {
+        bool dest_color_transfer_is_uint = false;
+        GetColorOwnershipTransferVulkanFormat(
+            key.GetColorFormat(), key.msaa_samples, &dest_color_transfer_is_uint);
+        switch (key.GetColorFormat()) {
+          case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+          case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA: {
+            for (u32 j = 0; j < 4; ++j) {
+              v.color.float32[j] =
+                  static_cast<f32>((clear_value >> (j * 8)) & 0xFF) * (1.0f / 0xFF);
+            }
+            if (key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
+                gamma_render_target_as_unorm16_) {
+              // 8_8_8_8_GAMMA is stored as linear in R16G16B16A16_UNORM.
+              for (u32 j = 0; j < 3; ++j) {
+                v.color.float32[j] =
+                    xenos::PWLGammaToLinear(v.color.float32[j]);
+              }
+            }
+          } break;
+          case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+          case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10: {
+            for (u32 j = 0; j < 3; ++j) {
+              v.color.float32[j] =
+                  static_cast<f32>((clear_value >> (j * 10)) & 0x3FF) * (1.0f / 0x3FF);
+            }
+            v.color.float32[3] =
+                static_cast<f32>((clear_value >> 30) & 0x3) * (1.0f / 0x3);
+          } break;
+          case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+          case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16: {
+            for (u32 j = 0; j < 3; ++j) {
+              v.color.float32[j] =
+                  xenos::Float7e3To32((clear_value >> (j * 10)) & 0x3FF);
+            }
+            v.color.float32[3] =
+                static_cast<f32>((clear_value >> 30) & 0x3) * (1.0f / 0x3);
+          } break;
+          case xenos::ColorRenderTargetFormat::k_16_16:
+          case xenos::ColorRenderTargetFormat::k_16_16_FLOAT: {
+            // Ignores the -32...32 vs -1...1 setting, like color clears via depth aliasing.
+            for (u32 j = 0; j < 2; ++j) {
+              u16 component = static_cast<u16>((clear_value >> (j * 16)) & 0xFFFF);
+              if (dest_color_transfer_is_uint) {
+                v.color.uint32[j] = component;
+              } else if (IsColor16FormatFloatLike(key.GetColorFormat())) {
+                v.color.float32[j] =
+                    rex::xenos::HalfToFloat(component);
+              } else {
+                v.color.float32[j] = std::max(
+                    static_cast<f32>(static_cast<i16>(component)) * (1.0f / 32767.0f), -1.0f);
+              }
+            }
+          } break;
+          case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+          case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT: {
+            // Ignores the -32...32 vs -1...1 setting, like color clears via depth aliasing.
+            for (u32 j = 0; j < 4; ++j) {
+              u16 component = static_cast<u16>((clear_value >> (j * 16)) & 0xFFFF);
+              if (dest_color_transfer_is_uint) {
+                v.color.uint32[j] = component;
+              } else if (IsColor16FormatFloatLike(key.GetColorFormat())) {
+                v.color.float32[j] =
+                    rex::xenos::HalfToFloat(component);
+              } else {
+                v.color.float32[j] = std::max(
+                    static_cast<f32>(static_cast<i16>(component)) * (1.0f / 32767.0f), -1.0f);
+              }
+            }
+          } break;
+          case xenos::ColorRenderTargetFormat::k_32_FLOAT: {
+            u32 component = static_cast<u32>(clear_value);
+            if (dest_color_transfer_is_uint) {
+              // Uses uint to keep denormals and NaNs.
+              v.color.uint32[0] = component;
+            } else {
+              v.color.float32[0] = std::bit_cast<f32>(component);
+            }
+          } break;
+          case xenos::ColorRenderTargetFormat::k_32_32_FLOAT: {
+            u32 component_0 = static_cast<u32>(clear_value);
+            u32 component_1 = static_cast<u32>(clear_value >> 32);
+            if (dest_color_transfer_is_uint) {
+              // Uses uint to keep denormals and NaNs.
+              v.color.uint32[0] = component_0;
+              v.color.uint32[1] = component_1;
+            } else {
+              v.color.float32[0] =
+                  std::bit_cast<f32>(component_0);
+              v.color.float32[1] =
+                  std::bit_cast<f32>(component_1);
+            }
+          } break;
+        }
+      }
+  return v;
 }
 
 VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
@@ -5888,7 +6145,7 @@ bool VulkanRenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_leng
 
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
     auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
-    FlushPendingClear(vulkan_rt);
+    FlushPendingClear(vulkan_rt, 6);
     vulkan_rt.SetTemporarySortIndex(UINT32_MAX);
   }
   UseEDRAMBuffer(EDRAMBufferUsage::kComputeWrite);

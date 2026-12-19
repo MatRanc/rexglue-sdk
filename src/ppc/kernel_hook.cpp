@@ -73,9 +73,15 @@ void GuestGlobalLockEnter() {
   if (!g_guest_lock_enabled || t_guest_lock_held) {
     return;
   }
+  // TEMP stats: per thread entries and contended entries, logged every 2^22 entries.
+  thread_local u64 t_enters = 0, t_contended = 0;
+  ++t_enters;
   for (u32 spins = 0;; ++spins) {
     if (!g_guest_lock.load(std::memory_order_relaxed) &&
         !g_guest_lock.exchange(true, std::memory_order_acquire)) {
+      if (spins) {
+        ++t_contended;
+      }
       break;
     }
     if (spins >= 64) {
@@ -83,6 +89,11 @@ void GuestGlobalLockEnter() {
     }
   }
   t_guest_lock_held = true;
+  if (!(t_enters & ((u64(1) << 22) - 1))) {
+    REXCPU_INFO("[guest-lock] thread {} entries {} contended {} ({:.2f}%)",
+                std::hash<std::thread::id>()(std::this_thread::get_id()) & 0xFFFF, t_enters,
+                t_contended, 100.0 * double(t_contended) / double(t_enters));
+  }
 }
 
 void GuestGlobalLockLeave(u32 msr) {

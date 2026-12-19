@@ -709,6 +709,35 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
                     interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index],
                     cutout);
+    // TEMP diagnostic: transfers that survive, with the overwrite cutout geometry.
+    if (!interlock_barrier_only && !last_update_transfers_[rt_bit_index].empty()) {
+      static std::unordered_set<u64> seen;
+      const RenderTargetKey& k = rt_keys[rt_bit_index];
+      u64 key = u64(k.key) | (u64(cutout ? (cutout->width_pixels | (cutout->height_pixels << 12))
+                                         : 0xFFFFFFu) << 32);
+      if (seen.size() < 64 && seen.insert(key).second) {
+        std::string rects;
+        for (const Transfer& t : last_update_transfers_[rt_bit_index]) {
+          Transfer::Rectangle r[Transfer::kMaxRectanglesWithCutout];
+          u32 n = t.GetRectangles(k.base_tiles, k.GetPitchTiles(), k.msaa_samples, k.Is64bpp(), r,
+                                  cutout);
+          for (u32 j = 0; j < n; ++j) {
+            rects += std::format(" [{},{} {}x{}]", r[j].x_pixels, r[j].y_pixels, r[j].width_pixels,
+                                 r[j].height_pixels);
+          }
+        }
+        REXGPU_INFO("[xfer-why] {}:f{}:p{}:b{} w={} surf_pitch={} cutout={} rect_list={} kills={} "
+                    "left:{}",
+                    k.is_depth ? 'D' : 'C', u32(k.resource_format), u32(k.pitch_tiles_at_32bpp), u32(k.base_tiles),
+                    k.GetWidth(), pitch_pixels,
+                    cutout ? std::format("{},{} {}x{}", cutout->x_pixels, cutout->y_pixels,
+                                         cutout->width_pixels, cutout->height_pixels)
+                           : std::string("none"),
+                    regs.Get<xenos::reg::VGT_DRAW_INITIATOR>().prim_type ==
+                        xenos::PrimitiveType::kRectangleList,
+                    pixel_shader_kills_pixels, rects);
+      }
+    }
   }
 
   if (interlock_barrier_only) {

@@ -217,7 +217,8 @@ class VulkanCommandProcessor : public CommandProcessor {
       VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer);
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer,
-      VkImageView transfer_dest_view, bool transfer_dest_is_depth);
+      VkImageView transfer_dest_view, bool transfer_dest_is_depth,
+      const VkClearValue* load_clear_value = nullptr, u32 load_clear_owned_max_y = UINT32_MAX);
   /**
    * Ends the render pass. Needed before anything outside the render pass scope, including
    * pipeline barriers that are not part of it. The submission must be open.
@@ -246,6 +247,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void RecordTextureLoadHoisted() { ++perf_stats_.tex_hoisted; }
   void RecordDeferredResolveClearStat();
   void RecordTransferPassStat(bool is_resolve_clear);
+  void RecordClearReason(u32 reason) { ++perf_stats_.clear_reason[reason < 16 ? reason : 15]; }
   bool IsXrayRecording() const { return xray_state_ == 1; }
   void RecordXrayTransfer(bool from_resolve_clear, bool src_is_depth, u32 src_fmt, u32 src_pitch,
                           u32 src_base, u32 src_msaa, bool dst_is_depth, u32 dst_fmt, u32 dst_pitch,
@@ -880,6 +882,7 @@ class VulkanCommandProcessor : public CommandProcessor {
     u64 rp_xfer_copy = 0;
     u64 rp_xfer_clear = 0;
     u64 deferred_resolve_clears = 0;
+    u64 clear_reason[16] = {};  // TEMP: why clear passes were not folded
     u64 tex_loads = 0;
     u64 tex_slices = 0;
     u64 tex_copy_regions = 0;
