@@ -1092,8 +1092,15 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
       bool direct_copied_to_texture = false;
       bool direct_aliased = false;
       void* direct_aliased_target = nullptr;
-      if (GetPath() == Path::kHostRenderTargets && !draw_resolution_scaled &&
-          GetXenosSettings().readback_resolve.Get() == "none" &&
+      // Direct copies skip shared memory, so they're only allowed for resolves the CPU readback
+      // doesn't take (readback off, or the size is outside the readback_resolve_min/max window).
+      const auto& vk_settings = command_processor_.GetVulkanSettings();
+      const u32 rb_min = vk_settings.readback_resolve_min_bytes.Get();
+      const u32 rb_max = vk_settings.readback_resolve_max_bytes.Get();
+      const u32 rb_len = resolve_info.copy_dest_extent_length;
+      const bool read_back = GetXenosSettings().readback_resolve.Get() != "none" &&
+                             rb_len >= rb_min && (!rb_max || rb_len <= rb_max);
+      if (GetPath() == Path::kHostRenderTargets && !draw_resolution_scaled && !read_back &&
           resolve_info.rb_copy_control.copy_sample_select == xenos::CopySampleSelect::k0 &&
           resolve_info.copy_dest_info.copy_dest_exp_bias == 0 &&
           !resolve_info.copy_dest_info.copy_dest_array) {
